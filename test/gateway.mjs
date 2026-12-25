@@ -33,13 +33,15 @@ const run = (...args) => execFileSync('magpie', args, {
   env, encoding: 'utf8', timeout: 20000, stdio: ['pipe', 'pipe', 'pipe'], input: 'local\n',
 })
 const calls = []
+const otherCalls = []
 const upstream = createServer(async (req, res) => {
   let raw = ''
   req.setEncoding('utf8')
   for await (const part of req) raw += part
   const body = JSON.parse(raw || '{}')
   if (!body.input) return res.writeHead(404).end()
-  calls.push(body)
+  if (req.url === '/other/v1/responses') otherCalls.push(body)
+  else calls.push(body)
   const reply = { object: 'response', id: 'resp_test', model: body.model, status: 'completed',
     output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }],
     usage: { input_tokens: 10, output_tokens: 1 } }
@@ -68,14 +70,20 @@ const upstream = createServer(async (req, res) => {
   res.end()
 })
 const headers = { authorization: 'Bearer magpie', 'content-type': 'application/json', session_id: '01a20000-0000-7000-8000-000000000004' }
-async function send(input, instructions) {
+async function send(input, instructions, provider = 'pirten') {
   const res = await fetch('http://' + addr + '/backend-api/codex/responses', {
     method: 'POST', headers, signal: AbortSignal.timeout(12000),
-    body: JSON.stringify({ model: 'pirten/gpt-test', prompt_cache_key: headers.session_id, input, instructions, stream: true }),
+    body: JSON.stringify({ model: provider + '/gpt-test', prompt_cache_key: headers.session_id, input, instructions, stream: true }),
   })
   const text = await res.text()
   assert.equal(res.status, 200, text.slice(0, 500))
   return text
+}
+function compactionItem(text) {
+  const event = text.split('\n').filter(x => x.startsWith('data: {')).map(x => JSON.parse(x.slice(6)))
+    .find(x => x.type === 'response.output_item.done' && x.item.type === 'compaction')
+  assert.ok(event, text.slice(0, 200))
+  return event.item
 }
 const health = () => fetch('http://127.0.0.1:' + port + '/health', { signal: AbortSignal.timeout(1000) }).then(r => r.json())
 const message = (role, text) => ({ type: 'message', role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] })
@@ -96,12 +104,14 @@ try {
   run('provider', 'add', 'pirten', 'url=' + base, 'responses=' + base, 'key=test', 'models=gpt-test', 'list=off', 'patience=off')
   run('model', 'api', 'pirten/gpt-test', 'responses')
   run('provider', 'retries', 'pirten', 'count=0')
+  // Identical model names, different providers. Only Pirten uses the relay.
+  const direct = upstreamBase.replace('/v1', '/other/v1')
+  run('provider', 'add', 'other', 'url=' + direct, 'responses=' + direct, 'key=test', 'models=gpt-test', 'list=off', 'patience=off')
+  run('model', 'api', 'other/gpt-test', 'responses')
   await new Promise(resolve => relayReserve.close(resolve))
   run('plugin', 'add', root)
   run('plugin', 'options', pkg.name, JSON.stringify(pkg.magpie.options))
-  run('plugin', 'login', 'pirten-compact')
-  run('provider', 'set', 'pirten-compact', 'patience=off')
-  run('codex', 'compact_model', 'pirten-compact/summary')
+  assert.match(run('codex', 'compact_model'), /model default$/m)
   await new Promise(resolve => reserve.close(resolve))
   gateway = spawn('magpie', ['serve'], { env, stdio: ['ignore', 'pipe', 'pipe'] })
   for (const pipe of [gateway.stdout, gateway.stderr]) pipe.on('data', chunk => { log += chunk })
@@ -146,18 +156,33 @@ try {
   console.log('Forked history compressed locally with one retry')
   {
     const before = calls.length
-    const text = await send([...history.slice(0, 6), latest, { type: 'compaction_trigger' }], 'native')
-    const event = text.split('\n').filter(x => x.startsWith('data: {')).map(x => JSON.parse(x.slice(6)))
-      .find(x => x.type === 'response.output_item.done' && x.item.type === 'compaction')
-    assert.ok(event, text.slice(0, 200))
+    const checkpoint = [...history.slice(0, 6), latest, { type: 'compaction_trigger' }]
+    const stats = await health()
+    const item = compactionItem(await send(checkpoint, 'native'))
     assert.equal(calls.length, before, 'native compaction must not contact the upstream')
-    assert.match(await send([event.item, message('user', 'resume')], 'native'), /response.completed/)
+    const after = await health()
+    assert.equal(after.nativeCompactions, 1)
+    assert.equal(after.attempts, stats.attempts)
+    assert.equal(after.recentEvents[0].summarySource, 'native')
+    assert.equal(otherCalls.length, 0)
+    assert.match(await send([item, message('user', 'resume')], 'native'), /response.completed/)
     const restored = JSON.stringify(calls.at(-1).input)
     assert.match(restored, /本地规则摘要/)
     assert.match(restored, /latest request/)
+    assert.equal(restored.split('本地规则摘要').length, 2)
     assert.equal(calls.length, before + 1)
-    console.log('Native compaction made zero upstream calls, context restored')
-
+    console.log('Pirten checkpoint stayed local and context was restored')
+    const relayBeforeOther = await health()
+    const otherItem = compactionItem(await send(checkpoint, 'native', 'other'))
+    assert.equal(otherCalls.length, 1)
+    assert.match(otherCalls[0].input.at(-1).content[0].text, /^You are performing a CONTEXT CHECKPOINT COMPACTION/)
+    assert.match(await send([otherItem, message('user', 'resume')], 'normal', 'other'), /response.completed/)
+    assert.equal(otherCalls.length, 2)
+    assert.doesNotMatch(JSON.stringify(otherCalls), /本地规则摘要/)
+    assert.equal(calls.length, before + 1)
+    assert.equal((await health()).requests, relayBeforeOther.requests)
+    assert.doesNotMatch(run('plugin', 'list'), /pirten-compact /)
+    console.log('Other provider used its own compaction and chat without contacting the Pirten relay')
   }
   // A warm Bun connection used to resend a POST internally after partial output.
   // Count actual vendor calls, since the relay cannot see a transport-level replay.

@@ -3,7 +3,6 @@ import http from 'node:http'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import { compactProvider } from './lib/native.mjs'
 import { createRelay } from './lib/relay.mjs'
 import { createMediaConverter } from './lib/media.mjs'
 import { buildSnapshot, writeDataScriptAtomic } from './lib/status-snapshot.mjs'
@@ -167,8 +166,7 @@ export const PirtenContinuation = async (_input, options) => {
   } catch (err) {
     console.warn(`[magpie-pirten-continuation] relay warning: ${err?.message || err}`)
   }
-  const config = normalizeServiceOptions(options)
-  return config.enabled && config.summaryMode !== 'off' ? compactProvider() : {}
+  return {}
 }
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)

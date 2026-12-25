@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { createRelay } from '../lib/relay.mjs'
+import { checkpointPrompt } from '../lib/native.mjs'
 
 const message = (role, content) => ({ type: 'message', role, content })
 const longLog = 'START\n' + 'a'.repeat(10000) + '\nERROR failure in src/app.ts\n' + 'b'.repeat(10000) + '\nEND'
@@ -52,6 +53,65 @@ async function setup(t, upstream, options = {}) {
     body: JSON.stringify(body) })
   return { calls, relay, send, health: () => fetch(url + '/health').then(r => r.json()) }
 }
+
+const checkpointMessage = message('user', [{ type: 'input_text', text: checkpointPrompt }])
+const checkpoint = {
+  ...original, input: [...input, checkpointMessage],
+  tools: [], tool_choice: 'auto', parallel_tool_calls: false,
+}
+
+test('Magpie checkpoints stream locally before media, sessions and upstream requests', async t => {
+  const mediaConverter = { convertBody: () => assert.fail('checkpoint must not process media') }
+  const f = await setup(t, done, { mediaConverter })
+  const res = await f.send(checkpoint)
+  assert.match(res.headers.get('content-type'), /text\/event-stream/)
+  const events = (await res.text()).split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)))
+  const text = events.find(e => e.type === 'response.output_text.delta').delta
+  assert.match(text, /original goal/)
+  assert.match(text, /current request/)
+  assert.doesNotMatch(text, /CONTEXT CHECKPOINT|sealed|system-only|developer-only/)
+  assert.equal(events.at(-1).type, 'response.completed')
+  assert.equal(events.at(-1).response.output[0].content[0].text, text)
+  const json = await (await f.send({ ...checkpoint, stream: false })).json()
+  assert.equal(json.output[0].content[0].text, text)
+  assert.equal(f.calls.length, 0)
+  const health = await f.health()
+  assert.equal(health.nativeCompactions, 2)
+  assert.equal(health.requests, 2)
+  assert.equal(health.sessions, 0)
+  assert.equal(health.attempts, 0)
+  assert.equal(health.active, 0)
+  assert.doesNotMatch(JSON.stringify(health), /original goal|current request|CONTEXT CHECKPOINT/)
+})
+
+test('quoted prompts, ordinary tools and non-final markers are not checkpoints', async t => {
+  const f = await setup(t, done)
+  const prompts = [
+    { ...checkpoint, input: [...input, message('user', [{ type: 'input_text', text: checkpointPrompt + ' Explain this.' }])] },
+    { ...checkpoint, tools: original.tools },
+    { ...checkpoint, input: [...checkpoint.input, message('user', 'continue')] },
+    { ...checkpoint, input: [...input, { ...checkpointMessage, role: 'developer' }] },
+  ]
+  for (const body of prompts) await (await f.send(body)).text()
+  assert.deepEqual(f.calls.map(c => c.body), prompts)
+  assert.equal(f.relay.status.nativeCompactions, 0)
+})
+
+test('an empty checkpoint fails locally without leaking history or contacting upstream', async t => {
+  const f = await setup(t, done)
+  const res = await f.send({ ...checkpoint, input: [input[0], checkpointMessage] })
+  assert.equal(res.status, 400)
+  assert.doesNotMatch(await res.text(), /system-only/)
+  assert.equal(f.calls.length, 0)
+  assert.equal(f.relay.status.nativeCompactions, 0)
+})
+
+test('summaryMode off leaves the original compaction model request intact', async t => {
+  const f = await setup(t, done, { summaryMode: 'off' })
+  await (await f.send(checkpoint)).text()
+  assert.deepEqual(f.calls.map(c => c.body), [checkpoint])
+  assert.equal(f.relay.status.nativeCompactions, 0)
+})
 
 test('default recovery is local and keeps the full recent tool exchange', async t => {
   const f = await setup(t, (res, n) => n === 1 ? limit(res) : done(res))

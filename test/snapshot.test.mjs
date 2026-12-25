@@ -31,7 +31,7 @@ test('buildSnapshot redacts secrets, full hashes, aliases, and raw session IDs',
       providers: [{ id: 'pirten', key: 'sk-SUPERSECRETKEY', responses: 'http://127.0.0.1:18886/v1' }],
     }))
     const snap = buildSnapshot({
-      relayStatus: { ready: true, port: 18886, requests: 12, rotations: 1, retries: 0 },
+      relayStatus: { ready: true, port: 18886, requests: 12, nativeCompactions: 2, rotations: 1, retries: 0 },
       recentEvents: [{ time: '2026-12-25T12:55:46Z', status: 200, category: 'ok', rotated: false, retried: false, imagesConverted: 1, imagesFailed: 0, ms: 50 }],
       config: { triggerTurns: 90, maxRetainedTurns: 14, rotateEvery: 90, port: 18886, visionMode: 'cache' },
       stateFile, mediaCacheDir: mediaDir, usageFile, providersFile,
@@ -51,6 +51,7 @@ test('buildSnapshot redacts secrets, full hashes, aliases, and raw session IDs',
     assert.equal(snap.mediaCache.count, 2)
     assert.equal(snap.mediaCache.totalKB, 3)
     assert.equal(snap.relay.cancelled, 0)
+    assert.equal(snap.relay.nativeCompactions, 2)
 
     const dataPath = join(dir, 'page', 'data.js')
     writeDataScriptAtomic(dataPath, { ...snap, note: '</script><script>alert(1)</script>' })

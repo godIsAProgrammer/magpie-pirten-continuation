@@ -1,6 +1,19 @@
-# Magpie Pirten Continuation 0.4.0
+# Magpie Pirten Continuation 0.4.1
 
 基于 [XiNian-dada/magpie-pirten-continuation](https://github.com/XiNian-dada/magpie-pirten-continuation) 的本地中继和 Magpie 插件。保留原项目的会话管理与附件处理。
+
+## 0.4.1 只处理 Pirten 的压缩
+
+将 `pirten` 的 Responses 地址单独指向本机中继。Codex 使用 Magpie 的默认压缩路由时，自动压缩与手动 `/compact` 都随会话当前的供应商走。即使两个供应商有同名模型，也只有经过该中继的请求会使用本地摘要。其他供应商保留自己的压缩设置。请勿将其他供应商的地址也指向这个中继。
+
+从 0.4.0 升级前，先运行 `magpie codex compact_model`。**只有结果为 `pirten-compact/summary` 时**，才需要先执行下面两条命令，随后通过 Magpie 插件管理器更新。第一条命令恢复所有 Codex 会话按各自供应商选择压缩路径，第二条注销旧版本的本地占位登录。0.4.1 已移除那个全局入口，无需再登录。普通聊天模型保持不变。
+
+```sh
+magpie codex compact_model default
+magpie plugin logout pirten-compact
+```
+
+若你主动指定了其他全局压缩模型，Magpie 会优先使用它，插件不会更改该设置。要启用下述本地压缩，请确保 `compact_model` 为 `default`，`pirten` 使用默认的 `compaction=magpie`，且 `summaryMode` 为 `local`。
 
 ## 0.4.0 自动续接
 
@@ -24,20 +37,13 @@
 - 摘要提取可见文本，排除结构化媒体、隐藏推理和系统或开发者指令。本地规则对旧记录去重，截取长输出首尾、报错和测试结果。摘要可能省略细节，恢复外部操作前应核实进度。
 - 使用序列化后 `input` 的 UTF-8 字节数比较压缩前后大小。若输入没有缩小就不重试。轮数超限时还必须减少模型输出段数。字节数不代表计费 Token。
 - 流式重试收到完成事件或非流式重试明确返回 `status: completed` 后，摘要和历史指纹在本进程内缓存，最多 32 条，有效期 24 小时，重启清空。会话、调用凭据、模型、指令、工具和先前历史必须匹配。回退、分叉、原生压缩或修改旧消息会跳过不匹配的缓存。复用前会检查新增的引用和工具调用，无法确认依赖关系时转发完整历史。再次超限时只摘要上一份摘要和新增的早期记录。
-- `GET /health` 和监控页提供中继摘要来源、复用次数、续接结果与输入字节变化，不发布对话和摘要正文。原生压缩由 Magpie 单独调用，不计入中继统计。
+- `GET /health` 和监控页提供中继摘要来源、复用次数、续接结果与输入字节变化，不发布对话和摘要正文。原生压缩成功次数单独计入 `nativeCompactions`，不会增加上游请求计数 `attempts`。
 
-### Codex 原生压缩（可选）
+### Codex 原生压缩
 
-中继只处理送到 Pirten 的 Responses 请求。Codex 的 `compaction_trigger` 由 Magpie 单独路由。要让原生压缩也使用本地规则，可在安装本插件后执行以下命令。先记下原来的 `compact_model`。下面的切换会影响经该 Magpie 实例使用此设置的所有 Codex 会话。
+当前验证的 Magpie 0.1.7573 会把 `compaction_trigger` 转成一条没有可用工具的摘要请求。中继在处理媒体和会话状态之前，核对末尾消息、完整的压缩提示和工具字段，在本机提取上下文。Magpie 将摘要封装为 Codex 检查点，后续请求由 Codex 发起。客户端已退出时，插件无法代替客户端继续任务。
 
-```sh
-magpie codex compact_model
-printf 'local\n' | magpie plugin login pirten-compact
-magpie provider set pirten-compact patience=off
-magpie codex compact_model pirten-compact/summary
-```
-
-`local` 是本机提供商的占位值。日常聊天继续选原模型。该入口只接受当前 Magpie 的本地 Codex 检查点请求，返回摘要供客户端恢复。原生压缩完成后，后续请求由 Codex 发起。客户端已经断开或退出时，插件无法替它重新发起任务。切换到 `off` 或停用插件前，请把 `compact_model` 恢复为先前记录的值。
+如果新版 Magpie 更改了这个请求格式，未匹配的请求会按普通请求转发。升级后可运行 `npm run test:gateway`，核对 Pirten 本地压缩、上下文恢复和另一供应商的独立路由。测试使用临时配置目录和两个本机模拟接口。
 
 ## 0.3.0 变更与升级
 
@@ -171,7 +177,7 @@ node <repo-dir>/bin/pirten-relay.mjs status --port 18886
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `enabled` | `true` | 是否启用中间件 |
-| `summaryMode` | `local` | `local` 在明确超限时使用本地规则压缩，`off` 关闭摘要并使用旧版按轮数折叠 |
+| `summaryMode` | `local` | `local` 在明确超限或识别到 Magpie 的 Codex 检查点时使用本地规则压缩，`off` 关闭摘要并使用旧版按轮数折叠 |
 | `triggerTurns` | `90` | 仅在 `off` 模式触发原文折叠的可见模型输出段阈值（范围 `2..99`） |
 | `maxRetainedTurns` | `14` | 近期保留轮数，摘要模式范围为 1 到 98，兼容模式下应小于 `triggerTurns` |
 | `rotatePromptCacheKey` | `false` | 是否在每次折叠时按递增 epoch 生成新的 `prompt_cache_key` |

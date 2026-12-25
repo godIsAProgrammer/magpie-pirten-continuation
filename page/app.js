@@ -122,8 +122,8 @@
     }
 
     $('relayEventMeta').textContent = mode ?
-      `本地 ${relay.localSummaries} · 复用 ${relay.summaryCacheHits} · 续接成功 ${relay.continued}` : '最近 15 条';
-    const sources = { local: '本地', cache: '复用' };
+      `原生压缩 ${relay.nativeCompactions ?? 0} · 超限摘要 ${relay.localSummaries} · 复用 ${relay.summaryCacheHits} · 续接成功 ${relay.continued}` : '最近 15 条';
+    const sources = { native: '原生压缩', local: '本地', cache: '复用' };
     const rBody = $('relayEventBody');
     rBody.textContent = '';
     const rEvents = Array.isArray(data.recentRelayEvents) ? data.recentRelayEvents : [];
