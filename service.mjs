@@ -3,6 +3,7 @@ import http from 'node:http'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { compactProvider } from './lib/native.mjs'
 import { createRelay } from './lib/relay.mjs'
 import { createMediaConverter } from './lib/media.mjs'
 import { buildSnapshot, writeDataScriptAtomic } from './lib/status-snapshot.mjs'
@@ -30,6 +31,7 @@ function normalizeServiceOptions(raw = {}) {
   } catch { /* relay will validate */ }
   return {
     enabled: source.enabled !== false,
+    summaryMode: source.summaryMode === 'off' ? 'off' : 'local',
     triggerTurns: num(source.triggerTurns, 90, 2, 99),
     maxRetainedTurns: num(source.maxRetainedTurns, 14, 1, 98),
     rotateEvery: num(source.rotateEvery, DEFAULT_ROTATE_EVERY, 1, 99),
@@ -53,7 +55,7 @@ function probeHealth(port) {
     const req = http.get({ host: '127.0.0.1', port, path: '/health', timeout: 500 }, res => {
       let body = ''
       res.setEncoding('utf8')
-      res.on('data', chunk => { if (body.length < 4096) body += chunk })
+      res.on('data', chunk => { if (body.length < 65536) body += chunk })
       res.on('end', () => {
         try {
           const parsed = JSON.parse(body)
@@ -117,6 +119,8 @@ async function startMonitorService(rawOptions = {}) {
       upstreamBase: config.upstreamBase,
       port: config.port,
       rotateEvery: config.rotateEvery,
+      summaryMode: config.summaryMode,
+      maxRetainedTurns: config.maxRetainedTurns,
       stateFile: config.stateFile,
       mediaConverter,
       onEvent(event) {
@@ -163,7 +167,8 @@ export const PirtenContinuation = async (_input, options) => {
   } catch (err) {
     console.warn(`[magpie-pirten-continuation] relay warning: ${err?.message || err}`)
   }
-  return {}
+  const config = normalizeServiceOptions(options)
+  return config.enabled && config.summaryMode !== 'off' ? compactProvider() : {}
 }
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)

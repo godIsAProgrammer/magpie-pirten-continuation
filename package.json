@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-continuation",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "description": "Magpie gateway middleware, managed loopback relay, and monitoring page for continuing Pirten Responses conversations past 100 calls.",
   "type": "module",
   "license": "MIT",
@@ -14,9 +14,9 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/XiNian-dada/magpie-pirten-continuation.git"
+    "url": "git+https://github.com/godIsAProgrammer/magpie-pirten-continuation.git"
   },
-  "homepage": "https://github.com/XiNian-dada/magpie-pirten-continuation",
+  "homepage": "https://github.com/godIsAProgrammer/magpie-pirten-continuation",
   "main": "./service.mjs",
   "bin": {
     "pirten-relay": "./bin/pirten-relay.mjs"
@@ -35,6 +35,9 @@
   "magpie": {
     "name": "Pirten Continuation",
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSI+PHJlY3Qgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiByeD0iNS41IiBmaWxsPSIjMjU2M2ViIi8+PGcgc3Ryb2tlPSIjZmZmZmZmIiBzdHJva2Utd2lkdGg9IjEuOCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgzIDMpIHNjYWxlKDAuNzUpIj48cGF0aCBkPSJNMTcgMmw0IDQtNCA0Ii8+PHBhdGggZD0iTTMgMTF2LTFhNCA0IDAgMCAxIDQtNGgxNCIvPjxwYXRoIGQ9Ik03IDIybC00LTQgNC00Ii8+PHBhdGggZD0iTTIxIDEzdjFhNCA0IDAgMCAxLTQgNEgzIi8+PHJlY3QgeD0iOC41IiB5PSI5IiB3aWR0aD0iNyIgaGVpZ2h0PSI2IiByeD0iMS41Ii8+PC9nPjwvc3ZnPg==",
+    "providers": {
+      "pirten-compact": { "localFolder": true }
+    },
     "middleware": "./pirten-continuation.middleware.js",
     "page": {
       "title": "Pirten Continuation",
@@ -47,6 +50,7 @@
     },
     "options": {
       "enabled": true,
+      "summaryMode": "local",
       "triggerTurns": 90,
       "maxRetainedTurns": 14,
       "rotateEvery": 90,
@@ -54,12 +58,13 @@
       "visionMode": "cache",
       "upstreamBase": "https://free.pirten.com/v1",
       "rotatePromptCacheKey": false,
-      "stripContinuationFields": true
+      "stripContinuationFields": false
     }
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "check": "node --check pirten-continuation.middleware.js && node --check service.mjs && node --check bin/pirten-relay.mjs && node --check lib/relay.mjs && node --check lib/media.mjs && node --check lib/status-snapshot.mjs && node --check page/app.js && node --check test/continuation.test.mjs && node --check test/relay.test.mjs && node --check test/media.test.mjs && node --check test/snapshot.test.mjs",
+    "test:gateway": "node test/gateway.mjs",
+    "check": "node --check pirten-continuation.middleware.js && node --check service.mjs && node --check bin/pirten-relay.mjs && node --check lib/probe.mjs && node --check lib/summary.mjs && node --check lib/native.mjs && node --check test/recovery.test.mjs && node --check lib/stream.mjs && node --check lib/relay.mjs && node --check lib/media.mjs && node --check lib/status-snapshot.mjs && node --check page/app.js && node --check test/continuation.test.mjs && node --check test/relay.test.mjs && node --check test/media.test.mjs && node --check test/snapshot.test.mjs && node --check test/gateway.mjs",
     "relay": "node ./bin/pirten-relay.mjs start"
   }
 }

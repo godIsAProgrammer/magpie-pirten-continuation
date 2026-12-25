@@ -17,7 +17,9 @@ Start options:
   --rotate-every <n>        Rotate session alias before request N+1 (env PIRTEN_ROTATE_EVERY, default 90)
   --state <path>            Session state JSON path (env PIRTEN_STATE_FILE)
   --vision <mode>           off | cache | ocr | magpie | auto (env PIRTEN_VISION_MODE, default cache)
-  --timeout-ms <n>          Upstream request timeout in ms
+  --summary-mode <mode>     local | off (default local)
+  --retain-turns <n>        Recent model turns to keep intact (default 14)
+  --timeout-ms <n>          Total relay request timeout in ms
   --max-body-bytes <n>      Max incoming request body size in bytes
   --max-image-bytes <n>     Max decoded inline image size in bytes
   --max-media-bytes <n>     Max decoded inline audio/video/file size in bytes
@@ -72,6 +74,7 @@ async function runStatus(args) {
 async function runStart(args) {
   const flags = parseFlags(args, new Set([
     '--upstream', '--port', '--rotate-every', '--state', '--vision',
+    '--summary-mode', '--retain-turns',
     '--timeout-ms', '--max-body-bytes', '--max-image-bytes', '--max-media-bytes', '--media-cache-dir', '--magpie-bin', '--ocr-cache-dir',
   ]))
   const upstreamBase = flags['--upstream'] ?? nonemptyEnv('PIRTEN_UPSTREAM_BASE') ?? 'https://free.pirten.com/v1'
@@ -85,6 +88,8 @@ async function runStart(args) {
     upstreamBase,
     port,
     rotateEvery,
+    summaryMode: flags['--summary-mode'] ?? 'local',
+    maxRetainedTurns: parseIntFlag('--retain-turns', flags['--retain-turns'] ?? '14', 1, 98),
   }
   const stateFile = flags['--state'] ?? nonemptyEnv('PIRTEN_STATE_FILE')
   if (stateFile !== undefined) relayOptions.stateFile = stateFile
@@ -105,7 +110,7 @@ async function runStart(args) {
   const upstreamUrl = new URL(upstreamBase)
   let logPath = upstreamUrl.pathname.replace(/\/+$/, '')
   if (logPath.endsWith('/responses')) logPath = logPath.slice(0, -'/responses'.length)
-  process.stdout.write(`pirten-relay listening on http://127.0.0.1:${address.port} -> ${upstreamUrl.origin}${logPath || '/v1'}/responses (rotateEvery=${rotateEvery}, vision=${visionMode})\n`)
+  process.stdout.write(`pirten-relay listening on http://127.0.0.1:${address.port} -> ${upstreamUrl.origin}${logPath || '/v1'}/responses (rotateEvery=${rotateEvery}, vision=${visionMode}, summary=${relayOptions.summaryMode})\n`)
 
   let closing = false
   const shutdown = async () => {

@@ -185,35 +185,17 @@ function checkpoint(items) {
   return { type: 'message', role: 'user', content: [{ type: 'input_text', text: text }].concat(attachments) };
 }
 
-/**
- * Fold a complete Responses input prefix, leaving a tool-pair-safe recent tail.
- * The latest compaction and latest system/developer message are hard barriers.
- * Unknown items/blocks or orphan outputs make the request ineligible to fold.
- * No provider-specific cumulative-call limit can be proven reset by this operation.
- */
-export function foldResponsesInput(input, rawOptions) {
-  if (!Array.isArray(input)) return null;
-  var options = normalizeConfig(rawOptions);
-  var start = 0;
-  for (var i = 0; i < input.length; i++) {
-    if (object(input[i]) && (input[i].type === 'compaction'
-      || protectedMessage(input[i]) || isCheckpoint(input[i]))) start = i + 1;
-  }
-  var priorCheckpoints = 0;
-  for (i = 0; i < start; i++) {
-    if (isCheckpoint(input[i])) priorCheckpoints++;
-  }
-  var before = countModelTurns(input, start);
-  if (before < options.triggerTurns) return null;
-
+// Shared with the relay so both paths agree on tool pairs and model turns.
+function safeCut(input, start, retain, completeResults) {
   var pending = Object.create(null);
   var seen = Object.create(null);
   var pendingCount = 0;
   var safe = [];
   var flags = [];
-  for (i = start; i < input.length; i++) {
+  for (var i = start; i < input.length; i++) {
     var item = input[i];
     if (!validItem(item)) return null;
+    if (pendingCount && protectedMessage(item)) return null;
     safe[i] = pendingCount === 0;
     flags[i] = model(item);
     if (own(PAIR_CALLS, item.type)) {
@@ -235,19 +217,81 @@ export function foldResponsesInput(input, rawOptions) {
     suffixTurns[i] = suffixTurns[i + 1] + (flags[i] && !flags[i + 1] ? 1 : 0);
   }
   var cut = start;
-  while (cut < input.length && suffixTurns[cut] > options.maxRetainedTurns) cut++;
+  while (cut < input.length && suffixTurns[cut] > retain) cut++;
+  // Include the output of the last archived tool if the very next edge
+  // closes the batch and still leaves all requested recent model turns.
+  if (completeResults && !safe[cut]) {
+    var next = cut;
+    while (next < input.length && !safe[next] && !flags[next]) next++;
+    if (safe[next] && suffixTurns[next] >= retain) cut = next;
+  }
   // Move back to a safe edge rather than orphaning a call/output or dividing one
   // contiguous model response. This may retain a few extra complete tool turns.
   while (cut > start && (!safe[cut] || (flags[cut - 1] && flags[cut]))) cut--;
-  if (cut <= start || cut >= input.length || suffixTurns[cut] >= options.triggerTurns) return null;
+  if (cut <= start || cut >= input.length) return null;
+  return { cut: cut, retained: suffixTurns[cut], pending: pendingCount };
+}
+
+export function summaryCut(input, keep) {
+  if (!Array.isArray(input)) return 0;
+  var start = 0;
+  for (var i = 0; i < input.length; i++) {
+    if (object(input[i]) && (input[i].type === 'compaction' || isCheckpoint(input[i]))) start = i + 1;
+  }
+  var turns = countModelTurns(input, start);
+  if (turns < 2) return 0;
+  var split = safeCut(input, start, Math.min(keep, Math.floor(turns / 2)), true);
+  if (!split || split.pending || split.retained >= turns) return 0;
+  return { start: start, end: split.cut };
+}
+
+/**
+ * Fold a complete Responses input prefix, leaving a tool-pair-safe recent tail.
+ * The latest compaction and latest system/developer message are hard barriers.
+ * Unknown items/blocks or orphan outputs make the request ineligible to fold.
+ * No provider-specific cumulative-call limit can be proven reset by this operation.
+ */
+export function foldResponsesInput(input, rawOptions) {
+  if (!Array.isArray(input)) return null;
+  var options = normalizeConfig(rawOptions);
+  var start = 0;
+  for (var i = 0; i < input.length; i++) {
+    if (object(input[i]) && (input[i].type === 'compaction'
+      || protectedMessage(input[i]) || isCheckpoint(input[i]))) start = i + 1;
+  }
+  // If a late instruction leaves too little history, partition older exchanges
+  // around the instructions instead of absorbing them into a user checkpoint.
+  if (countModelTurns(input, start) < options.triggerTurns) {
+    while (start > 0 && input[start - 1] && input[start - 1].type !== 'compaction'
+        && !isCheckpoint(input[start - 1])) start--;
+  }
+  var priorCheckpoints = 0;
+  for (i = 0; i < start; i++) {
+    if (isCheckpoint(input[i])) priorCheckpoints++;
+  }
+  var before = countModelTurns(input, start);
+  if (before < options.triggerTurns) return null;
+
+  var split = safeCut(input, start, options.maxRetainedTurns);
+  if (!split || split.retained >= options.triggerTurns) return null;
+  var cut = split.cut;
   var folded = input.slice(start, cut);
   if (countModelTurns(folded) === 0) return null;
-  var replacement = checkpoint(folded);
+  var replacement = [];
+  var segment = [];
+  for (i = 0; i < folded.length; i++) {
+    if (protectedMessage(folded[i])) {
+      if (segment.length) replacement.push(checkpoint(segment));
+      segment = [];
+      replacement.push(folded[i]);
+    } else segment.push(folded[i]);
+  }
+  if (segment.length) replacement.push(checkpoint(segment));
   return {
-    input: input.slice(0, start).concat([replacement], input.slice(cut)),
+    input: input.slice(0, start).concat(replacement, input.slice(cut)),
     beforeTurns: before,
-    afterTurns: suffixTurns[cut],
-    retainedTurns: suffixTurns[cut],
+    afterTurns: split.retained,
+    retainedTurns: split.retained,
     foldedItems: cut - start,
     epoch: priorCheckpoints + 1,
   };
@@ -271,7 +315,11 @@ export function onProvider(body, ctx) {
     if (!options.enabled || !object(ctx) || ctx.protocol !== 'responses') return undefined;
     if (!object(ctx.provider) || options.providerIds.indexOf(ctx.provider.id) === -1) return undefined;
     if (!object(body) || !Array.isArray(body.input)) return undefined;
-    var folded = foldResponsesInput(body.input, options);
+    // A chained client may be sending only the newest message. Preserve its
+    // references unless the operator explicitly guarantees complete history.
+    if (!options.stripContinuationFields && (body.previous_response_id || body.conversation)) return undefined;
+    // With the relay handling rejections, do not expand the transcript into JSON first.
+    var folded = ctx.options && ctx.options.summaryMode === 'off' ? foldResponsesInput(body.input, options) : null;
     if (!folded) {
       if (options.stripContinuationFields && (own(body, 'previous_response_id') || own(body, 'conversation'))) {
         var stripped = clone(body);

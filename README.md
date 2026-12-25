@@ -1,10 +1,55 @@
-# magpie-pirten-continuation
+# Magpie Pirten Continuation 0.4.0
 
-针对 Magpie 自定义供应商 `pirten`（Responses API）的网关中间件与本地回环中继，改编自 `dsh-passthrough-compact@0.3.0` 的原文折叠与伪会话中继设计（MIT）。
+基于 [XiNian-dada/magpie-pirten-continuation](https://github.com/XiNian-dada/magpie-pirten-continuation) 的本地中继和 Magpie 插件。保留原项目的会话管理与附件处理。
 
-## 背景与根因
+## 0.4.0 自动续接
 
-根据本机 `~/.config/magpie/usage.jsonl` 中的真实报错，`pirten` 存在两个独立限制：
+**摘要完全由本地规则生成，无需额外模型或 API 密钥。** 原模型仍会收到正常请求和压缩后的重试请求，费用由原服务商决定。附件识别使用单独的 `visionMode` 设置。
+
+| 场景 | 中继行为 |
+| --- | --- |
+| 首次请求正常 | 原模型直接回复，即使超过 90 轮也不主动摘要 |
+| HTTP 400、413、422 的 JSON 或纯文本错误明确提示历史轮数或上下文过长 | 在同一客户端连接内生成摘要，缩短历史，向原模型重试一次 |
+| HTTP 200 的 Responses 事件流开头返回明确超限 | 仅在尚未放行正文、工具或其他未知事件时尝试恢复 |
+| 已出现输出、请求取消、无安全分割点或无法缩小输入 | 停止自动续接，保留原响应或取消状态 |
+| 普通参数错误（包括引述超限文案的报错）、原模型 429 或 503 | 直接透传 |
+| 重试仍失败 | 返回重试结果，停止尝试 |
+| 服务商独立累计调用次数 | 沿用原中继逻辑，与上下文压缩共用一次重试预算 |
+
+中继检查流式开头最多 64 KiB、256 个数据块，最长等待 1.5 秒。后续事件仍会影响监控结果。中继整体请求默认最多 300 秒。Magpie 及服务商可能自行重试。
+
+### 保留内容与缓存
+
+- 原始客户端历史不变。转发时保留用户、系统和开发者消息、工具定义、当前请求，以及近期约 14 轮的完整调用和结果。短对话保留约后一半。未知依赖和未配对工具会阻止压缩。附件仍按现有媒体策略处理。
+- 摘要提取可见文本，排除结构化媒体、隐藏推理和系统或开发者指令。本地规则对旧记录去重，截取长输出首尾、报错和测试结果。摘要可能省略细节，恢复外部操作前应核实进度。
+- 使用序列化后 `input` 的 UTF-8 字节数比较压缩前后大小。若输入没有缩小就不重试。轮数超限时还必须减少模型输出段数。字节数不代表计费 Token。
+- 流式重试收到完成事件或非流式重试明确返回 `status: completed` 后，摘要和历史指纹在本进程内缓存，最多 32 条，有效期 24 小时，重启清空。会话、调用凭据、模型、指令、工具和先前历史必须匹配。回退、分叉、原生压缩或修改旧消息会跳过不匹配的缓存。复用前会检查新增的引用和工具调用，无法确认依赖关系时转发完整历史。再次超限时只摘要上一份摘要和新增的早期记录。
+- `GET /health` 和监控页提供中继摘要来源、复用次数、续接结果与输入字节变化，不发布对话和摘要正文。原生压缩由 Magpie 单独调用，不计入中继统计。
+
+### Codex 原生压缩（可选）
+
+中继只处理送到 Pirten 的 Responses 请求。Codex 的 `compaction_trigger` 由 Magpie 单独路由。要让原生压缩也使用本地规则，可在安装本插件后执行以下命令。先记下原来的 `compact_model`。下面的切换会影响经该 Magpie 实例使用此设置的所有 Codex 会话。
+
+```sh
+magpie codex compact_model
+printf 'local\n' | magpie plugin login pirten-compact
+magpie provider set pirten-compact patience=off
+magpie codex compact_model pirten-compact/summary
+```
+
+`local` 是本机提供商的占位值。日常聊天继续选原模型。该入口只接受当前 Magpie 的本地 Codex 检查点请求，返回摘要供客户端恢复。原生压缩完成后，后续请求由 Codex 发起。客户端已经断开或退出时，插件无法替它重新发起任务。切换到 `off` 或停用插件前，请把 `compact_model` 恢复为先前记录的值。
+
+## 0.3.0 变更与升级
+
+- 默认保留增量引用。中继需要完整历史，无法处理的增量请求会明确返回 409。升级时检查之前保存的插件选项，已有的显式设置会继续生效。
+- 超过折叠阈值后，即使末尾追加了开发者指令，较早的完整轮次仍可分段折叠。指令留在各段之间，最新原生压缩和旧 checkpoint 之前的历史保持不变。
+- 中继以 Responses 结束事件判断流式状态，区分成功、失败、未完成和中断。事件头与正文冲突时，不把该事件视为完成。504 计入失败和超时，客户端取消单独计数。页面的近期渠道样本来自 Magpie 日志，其 HTTP 状态与中继观察到的流式结果含义不同。
+- Bun 中继关闭上游连接复用，避免复用连接在输出中断后自动重发 POST。每次请求可能增加建连耗时。大响应按块读取结束状态，已收到部分内容后上游断开计为中断，客户端主动取消计为 499。
+- 在源码目录执行 `npm run test:gateway` 可启动隔离的 Magpie 和 Bun 进程，使用临时 HOME 和本地模拟上游。
+
+## 原版设计背景
+
+根据上游项目记录，`pirten` 存在两个独立限制：
 
 1. **会话累计调用 100 次上限**
    - 报错：`Pirten: 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响）`（HTTP 400）。
@@ -20,10 +65,10 @@
 
 - [pirten-continuation.middleware.js](pirten-continuation.middleware.js)（运行于 Magpie 内置 `moejs` 引擎，同步、ES2019、零依赖、无 I/O）：
   - 仅作用于 `provider.id === "pirten"` 且 `protocol === "responses"` 的请求。
-  - 当可见模型输出段（`assistant` 与连续 `reasoning` / 工具调用等）达到 `triggerTurns`（默认 `90`）时，将较早历史无损序列化为单条 `user` checkpoint，保留最近 `maxRetainedTurns`（默认 `14`）段完整上下文、工具调用配对及尾部 `reasoning`（含 `encrypted_content`）。
+  - 仅在 `summaryMode` 选为 `off` 的兼容模式下按轮数折叠。当可见模型输出段（`assistant` 与连续 `reasoning` / 工具调用等）达到 `triggerTurns`（默认 `90`）时，将较早历史无损序列化为单条 `user` checkpoint，保留最近 `maxRetainedTurns`（默认 `14`）段完整上下文、工具调用配对及尾部 `reasoning`（含 `encrypted_content`）。
   - 同时从 `message.content` 与 `function_call_output` / `custom_tool_call_output` / `local_shell_call_output` 的数组 `output` 中提取 `input_image` / `input_file` 至 checkpoint 附件区，避免把数 MB 图片的 base64 文本直接序列化进 checkpoint 文本造成 token 爆炸。
-  - 所有 `system` / `developer` 消息与最新 `compaction` / 严格匹配完整头部与尾部的既有 checkpoint 作为硬屏障不被跨越（用户粘贴代码片段含标签名不会误触发屏障）；未知结构或孤立工具输出保守跳过（返回 `undefined`）。
-  - 默认仅在真正发生折叠时移除 `previous_response_id` / `conversation`；配合中继时建议开启 `stripContinuationFields: true`（仅适用于始终重发完整 `input` 的客户端）。
+  - 所有 `system` / `developer` 消息原样保留，最新 `compaction` / 严格匹配完整头部与尾部的既有 checkpoint 作为硬屏障不被跨越（用户粘贴代码片段含标签名不会误触发屏障）；未知结构或孤立工具输出保守跳过（返回 `undefined`）。
+  - 默认保留 `previous_response_id` / `conversation` 并跳过折叠。可显式开启 `stripContinuationFields: true`（仅适用于始终重发完整 `input` 的客户端）。
   - **注意**：配合 `pirten-relay` 使用时请保持 `rotatePromptCacheKey: false`，避免无会话头时中继将其误判为新会话、或在有会话头时被中继直接覆盖为 `alias`。
 - [service.mjs](service.mjs) + [lib/status-snapshot.mjs](lib/status-snapshot.mjs) + [page/](page/)（Magpie 插件宿主托管中继与监控页）：
   - 由 Magpie 的 Bun 插件宿主加载 `service.mjs`，启动前先探测 `http://127.0.0.1:18886/health`（命中则复用，避免终端 `magpie plugin list` 等临时宿主冲突）。
@@ -34,7 +79,7 @@
   - 拒绝带 `Origin` 的浏览器来源请求（403）和缺失 `Authorization` 的请求（401）；遇到非空 `previous_response_id` / `conversation` 默认返回 409（拒绝静默丢弃）。
   - 持久化文件 `~/.config/magpie/pirten-continuation/sessions.json`（目录 `0700` / 文件 `0600`，原子写 + 带 `O_EXCL` 互斥保护的 PID 死锁回收，会话条目上限 `1024`），仅保存原会话标识的 SHA-256、随机 UUID `alias` 与计数；损坏 JSON 启动失败且不覆盖原文件。
   - 当命中高优先级会话头或 `prompt_cache_key` 时，不再覆盖 `x-client-request-id`。
-  - 默认每 `90` 次请求前轮换 `alias`；仅当 HTTP 400 的 JSON `error.message`（或非 JSON 原文）匹配精准中文 100 次上限且尚未向客户端发送响应头时，换新 `alias` 重试一次（并发同批请求共用已轮换的新 `alias`，避免双倍轮换）。其他 400 / 403 / 429 一律原样透传不重试。
+  - 默认每 `90` 次请求前轮换 `alias`；仅当 HTTP 400 的 JSON `error.message`（或非 JSON 原文）匹配精准中文 100 次上限且尚未向客户端发送响应头时，换新 `alias` 重试一次（并发同批请求共用已轮换的新 `alias`，避免双倍轮换）。上下文和轮数超限按上文单独处理。
 - [lib/media.mjs](lib/media.mjs)（供 `pirten-relay` 可选调用的 `message` 媒体预处理）：
   - **仅改写 `message` 项**（`user` 与 checkpoint 附件），**保留 `custom_tool_call_output.output` 中的媒体块原样不变**，避免破坏模型主动调用 `view_image` 读图。
   - 仅处理内联 base64 载荷（严格 MIME/格式白名单 + 解码大小上限 + `0600` 文件权限，不走命令行参数传递 base64，不抓取远程 URL，不读取任意本地路径；`input_file.filename` 仅经清洗后用于提示文本，落盘路径固定为 `<sha256>.<ext>`）。
@@ -55,6 +100,7 @@
 cd <repo-dir>
 npm run check
 npm test
+npm run test:gateway
 ```
 
 ### 2. 添加 Magpie 中间件
@@ -63,19 +109,24 @@ npm test
 /Applications/magpie.app/Contents/MacOS/magpie plugin add <repo-dir>
 ```
 
-可选参数（示例，若客户端始终重发完整 `input` 建议开启 `stripContinuationFields`）：
+可选参数（示例，仅在客户端始终重发完整 `input` 时才可开启 `stripContinuationFields`）：
 
 ```bash
 /Applications/magpie.app/Contents/MacOS/magpie plugin options magpie-pirten-continuation '{
   "enabled": true,
+  "summaryMode": "local",
   "triggerTurns": 90,
   "maxRetainedTurns": 14,
   "rotatePromptCacheKey": false,
-  "stripContinuationFields": true
+  "stripContinuationFields": false
 }'
 ```
 
-### 3. 启动本地中继
+### 3. 检查本地中继
+
+Magpie 通常会自动托管中继。先用 `curl -fsS http://127.0.0.1:18886/health` 确认 `ready` 和 `summaryMode`。如已有旧进程占用该端口，插件会复用它。需要重新加载旧进程才能使用新设置。
+
+仅在没有托管中继时手动启动独立进程。
 
 ```bash
 node <repo-dir>/bin/pirten-relay.mjs start \
@@ -120,10 +171,11 @@ node <repo-dir>/bin/pirten-relay.mjs status --port 18886
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `enabled` | `true` | 是否启用中间件 |
-| `triggerTurns` | `90` | 触发原文折叠的可见模型输出段阈值（范围 `2..99`） |
-| `maxRetainedTurns` | `14` | 折叠后保留的近期模型输出段数（范围 `1..triggerTurns-1`） |
+| `summaryMode` | `local` | `local` 在明确超限时使用本地规则压缩，`off` 关闭摘要并使用旧版按轮数折叠 |
+| `triggerTurns` | `90` | 仅在 `off` 模式触发原文折叠的可见模型输出段阈值（范围 `2..99`） |
+| `maxRetainedTurns` | `14` | 近期保留轮数，摘要模式范围为 1 到 98，兼容模式下应小于 `triggerTurns` |
 | `rotatePromptCacheKey` | `false` | 是否在每次折叠时按递增 epoch 生成新的 `prompt_cache_key` |
-| `stripContinuationFields` | `false` | 是否在未达折叠阈值时也移除 `previous_response_id` 与 `conversation` |
+| `stripContinuationFields` | `false` | 确认提供完整历史，允许移除 `previous_response_id` 与 `conversation` |
 
 ### `pirten-relay` CLI 选项
 
@@ -134,6 +186,8 @@ node <repo-dir>/bin/pirten-relay.mjs status --port 18886
 | `--rotate-every` | `PIRTEN_ROTATE_EVERY` | `90` |
 | `--state` | `PIRTEN_STATE_FILE` | `~/.config/magpie/pirten-continuation/sessions.json` |
 | `--vision` | `PIRTEN_VISION_MODE` | `cache`（可选 `off` / `cache` / `ocr` / `magpie` / `auto`） |
+| `--summary-mode` | — | `local`，与插件选项含义一致 |
+| `--retain-turns` | — | `14` |
 | `--timeout-ms` | — | `300000` |
 | `--max-body-bytes` | — | `67108864`（64 MiB） |
 | `--max-image-bytes` | — | `16777216`（16 MiB） |

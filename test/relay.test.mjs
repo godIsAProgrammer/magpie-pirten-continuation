@@ -295,3 +295,129 @@ test('client abort increments cancelled (499) without counting as failed', async
     assert.equal(health.recentEvents[0].category, 'cancelled')
   } finally { await f.dispose() }
 })
+
+test('SSE terminal state drives monitoring even after partial text or a fragmented frame', async () => {
+  const frames = [
+    ['response.failed', 'stream_failed'], ['response.incomplete', 'incomplete'], ['error', 'stream_failed'],
+    ['', 'interrupted'], ['response.completed', 'ok'],
+  ]
+  let wire
+  const f = await fixture((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write(wire.subarray(0, 52))
+    setTimeout(() => res.end(wire.subarray(52)), 5)
+  })
+  try {
+    for (const [type, expected] of frames) {
+      wire = Buffer.from('data: {"type":"response.output_text.delta","delta":"中文"}\r\n\r\n' +
+        (type ? 'data: ' + JSON.stringify({ type }) + '\n\ndata: [DONE]\n\n' : ''))
+      const r = await fetch(f.base + '/v1/responses', { method: 'POST', headers: { authorization: 'Bearer test', session_id: 'one' }, body: '{"input":[]}' })
+      assert.deepEqual(Buffer.from(await r.arrayBuffer()), wire)
+      const health = await fetch(f.base + '/health').then(r => r.json())
+      assert.equal(health.recentEvents[0].category, expected)
+    }
+    assert.equal(f.relay.status.failed, 4)
+    assert.equal(f.relay.status.retries, 0)
+  } finally { await f.dispose() }
+})
+
+test('relay timeout is a failure distinct from client cancellation', async () => {
+  const f = await fixture(() => {}, { timeoutMs: 120 })
+  try {
+    const r = await fetch(f.base + '/v1/responses', { method: 'POST', headers: { authorization: 'Bearer test', session_id: 'one' }, body: '{"input":[]}' })
+    assert.equal(r.status, 504)
+    const health = await fetch(f.base + '/health').then(r => r.json())
+    assert.equal(health.recentEvents[0].category, 'timeout')
+    assert.equal(health.timeouts, 1)
+    assert.equal(health.cancelled, 0)
+    assert.equal(health.failed, 1)
+  } finally { await f.dispose() }
+})
+
+test('large data-only SSE frames preserve bytes and read terminal metadata in any order', async () => {
+  const noisy = '中文\n"\\{}[] response.failed '.repeat(4000)
+  let wire
+  const f = await fixture((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    for (let i = 0; i < wire.length; i += 4093) res.write(wire.subarray(i, i + 4093))
+    res.end()
+  })
+  try {
+    for (const [type, expected] of [
+      ['response.completed', 'ok'], ['response.failed', 'stream_failed'],
+      ['response.incomplete', 'incomplete'], ['response.output_text.delta', 'interrupted'],
+    ]) {
+      const event = { response: { output: [{ type: 'response.completed', text: noisy }] }, type }
+      wire = Buffer.from('data: ' + JSON.stringify(event) + '\r\n\r\ndata: [DONE]\n\n')
+      const r = await fetch(f.base + '/v1/responses', { method: 'POST', headers: { authorization: 'Bearer test', session_id: 'one' }, body: '{"input":[]}' })
+      assert.deepEqual(Buffer.from(await r.arrayBuffer()), wire)
+      const health = await fetch(f.base + '/health').then(r => r.json())
+      assert.equal(health.recentEvents[0].category, expected)
+    }
+  } finally { await f.dispose() }
+})
+
+test('a broken upstream after a delta is an interruption, not a client cancellation', async () => {
+  let calls = 0
+  const f = await fixture((req, res) => {
+    calls++
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write('data: {"type":"response.output_text.delta","delta":"partial"}\n\n')
+    setTimeout(() => res.destroy(), 75)
+  })
+  try {
+    const r = await fetch(f.base + '/v1/responses', { method: 'POST', headers: { authorization: 'Bearer test', session_id: 'one' }, body: '{"input":[]}' })
+    await assert.rejects(r.text())
+    const health = await fetch(f.base + '/health').then(r => r.json())
+    assert.equal(calls, 1)
+    assert.equal(health.failed, 1)
+    assert.equal(health.cancelled, 0)
+    assert.equal(health.recentEvents[0].category, 'interrupted')
+    assert.equal(health.recentEvents[0].status, 502)
+  } finally { await f.dispose() }
+})
+
+test('SSE metadata survives split fields, multiline events and escaped text without trusting truncated frames', async () => {
+  const { streamMonitor } = await import('../lib/stream.mjs')
+  const { once } = await import('node:events')
+  for (const [frame, category] of [
+    [': heartbeat\r\nevent: response.completed\r\ndata: {"response":\r\ndata: {"status":"completed"}}\r\n\r\n', 'ok'],
+    ['event: response.completed\ndata: {"response":', 'interrupted'],
+    ['event: response.completed\ndata: {"response":{"status":"failed"}}\n\n', 'stream_failed'],
+    ['event: response.completed\ndata: {"type":"response.output_text.delta"}\n\n', 'interrupted'],
+    ['event: response.completed\ndata: {"status":"in_progress"}\n\n', 'incomplete'],
+    ['event: response.completed\ndata: {"status":"failed"}\n\n', 'stream_failed'],
+    ['event: response.in_progress\ndata: {"type":"response.completed"}\n\n', 'interrupted'],
+    ['data:{"type":"response.completed"}\n\n', 'ok'],
+    ['data: {"type":"response.output_text.delta","delta":"中文"}\n\n', 'interrupted'],
+  ]) {
+    const monitor = streamMonitor()
+    const chunks = []
+    monitor.transform.on('data', chunk => chunks.push(chunk))
+    const end = once(monitor.transform, 'end')
+    for (const byte of Buffer.from(frame)) monitor.transform.write(Buffer.from([byte]))
+    monitor.transform.end()
+    await end
+    assert.equal(Buffer.concat(chunks).toString(), frame)
+    assert.equal(monitor.result(), category)
+  }
+})
+
+test('an actual client cancellation after a delta still counts as 499', async () => {
+  const f = await fixture((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write('data: {"type":"response.output_text.delta","delta":"first"}\n\n')
+  })
+  try {
+    const controller = new AbortController()
+    const r = await fetch(f.base + '/v1/responses', { method: 'POST', signal: controller.signal,
+      headers: { authorization: 'Bearer test', session_id: 'one' }, body: '{"input":[]}' })
+    assert.equal((await r.body.getReader().read()).done, false)
+    controller.abort()
+    for (let i = 0; i < 50 && f.relay.status.active; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    const health = await fetch(f.base + '/health').then(r => r.json())
+    assert.equal(health.failed, 0)
+    assert.equal(health.cancelled, 1)
+    assert.equal(health.recentEvents[0].status, 499)
+  } finally { await f.dispose() }
+})

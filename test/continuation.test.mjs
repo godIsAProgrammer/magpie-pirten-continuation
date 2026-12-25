@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { onProvider } from '../pirten-continuation.middleware.js'
 
-const DEFAULT_OPTIONS = { enabled: true, triggerTurns: 90, maxRetainedTurns: 14 }
+const DEFAULT_OPTIONS = { enabled: true, summaryMode: 'off', triggerTurns: 90, maxRetainedTurns: 14 }
 const modelTypes = new Set(['reasoning', 'function_call', 'custom_tool_call', 'local_shell_call'])
 const mediaTypes = new Set(['input_image', 'input_file', 'image', 'file'])
 
@@ -103,7 +103,7 @@ for (const turns of [90, 100, 101, 200, 1000]) {
   })
 }
 
-test('only a real fold clears upstream continuation; unrelated options and session identity survive', () => {
+test('explicit full-history mode clears upstream continuation; unrelated options and session identity survive', () => {
   const body = {
     input: history(100), model: 'fixture-model', stream: true, previous_response_id: 'resp_old',
     conversation: { id: 'conv_old' }, prompt_cache_key: 'original-stable-cache-key',
@@ -111,7 +111,7 @@ test('only a real fold clears upstream continuation; unrelated options and sessi
     instructions: 'Keep this exact instruction', tools: [{ type: 'function', name: 'fixture', parameters: { type: 'object' } }],
     parallel_tool_calls: true, text: { format: { type: 'text' } },
   }
-  const result = run(body)
+  const result = run(body, { options: { stripContinuationFields: true } })
   assert.ok(result)
   assert.equal(Object.hasOwn(result, 'previous_response_id'), false)
   assert.equal(Object.hasOwn(result, 'conversation'), false)
@@ -358,4 +358,23 @@ test('input_audio and input_video blocks are accepted and extracted to checkpoin
   assert.equal(cp.content[0].text.includes(videoUrl), false)
   assert.deepEqual(cp.content[1], { type: 'input_audio', input_audio: { data: audioData, format: 'wav' } })
   assert.deepEqual(cp.content[2], { type: 'input_video', video_url: videoUrl })
+})
+
+test('a chained request is never made stateless by the shipped configuration, even at the threshold', async () => {
+  const pkg = JSON.parse(await (await import('node:fs/promises')).readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  for (const input of [[message('user', 'next')], history(100)]) {
+    for (const chain of [{ conversation: 'id' }, { previous_response_id: 'resp' }]) {
+      assert.equal(run({ input, ...chain }, { options: pkg.magpie.options }), undefined)
+      assert.equal(run({ input, ...chain }), undefined)
+    }
+  }
+})
+
+test('a late instruction never hides an overlong history or becomes checkpoint text', () => {
+  const tail = [message('developer', 'new restriction'), message('user', 'resume')]
+  const result = run({ input: [...history(100), ...tail] })
+  assert.ok(result)
+  assert.deepEqual(result.input.slice(-2), tail)
+  assert.equal(modelSegments(result.input), 14)
+  assert.equal(result.input[0].content[0].text.includes('new restriction'), false)
 })

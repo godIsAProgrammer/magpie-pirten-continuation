@@ -31,6 +31,14 @@
   }
 
   function categoryTag(cat, status) {
+    if (cat === 'context') return el('span', 'tag err', '上下文过长');
+    if (cat === 'turns') return el('span', 'tag err', '历史轮数超限');
+    if (cat === 'timeout') return el('span', 'tag err', '504 超时');
+    if (cat === 'response_failed') return el('span', 'tag err', '响应失败');
+    if (cat === 'unconfirmed') return el('span', 'tag warn', '未确认完成');
+    if (cat === 'stream_failed') return el('span', 'tag err', '流式失败');
+    if (cat === 'incomplete') return el('span', 'tag warn', '未完成');
+    if (cat === 'interrupted') return el('span', 'tag warn', '流式中断');
     if (cat === 'ok') return el('span', 'tag ok', `${status} 正常`);
     if (cat === 'session_100') return el('span', 'tag err', '400 100次上限');
     if (cat === 'image_blocked') return el('span', 'tag err', '400 图片拦截');
@@ -64,8 +72,10 @@
       routePill.className = 'pill';
     }
 
+    const mode = relay.summaryMode === 'local' ? '仅本地摘要' : '';
+    const policy = mode ? `${mode} · 保留近期 ${cfg.maxRetainedTurns ?? 14} 轮` : `折叠阈值 ${cfg.triggerTurns ?? 90}→${cfg.maxRetainedTurns ?? 14}`;
     $('subtitle').textContent =
-      `折叠阈值 ${cfg.triggerTurns ?? 90}→${cfg.maxRetainedTurns ?? 14} · 轮换阈值 ${cfg.rotateEvery ?? 90} · 图片策略 ${cfg.visionMode || 'cache'} · 更新于 ${fmtTime(data.generatedAt)}`;
+      `${policy} · 轮换阈值 ${cfg.rotateEvery ?? 90} · 图片策略 ${cfg.visionMode || 'cache'} · 更新于 ${fmtTime(data.generatedAt)}`;
 
     const notice = $('noticeBanner');
     if (routing.routedToRelay === false) {
@@ -83,7 +93,7 @@
     $('kpiSessionMeta').textContent = `持久化会话 ${sessions.total ?? 0} 个 · 当前并发 ${relay.active ?? 0}`;
 
     $('kpiRelay').textContent = `${relay.requests ?? 0} / ${relay.rotations ?? 0}`;
-    $('kpiRelayMeta').textContent = `上限重试 ${relay.retries ?? 0} · 取消 ${relay.cancelled ?? 0} · 失败 ${relay.failed ?? 0} · 尝试 ${relay.attempts ?? 0}`;
+    $('kpiRelayMeta').textContent = `上限重试 ${relay.retries ?? 0} · 取消 ${relay.cancelled ?? 0} · 失败 ${relay.failed ?? 0}（超时 ${relay.timeouts ?? 0}） · 尝试 ${relay.attempts ?? 0}`;
 
     $('kpiMedia').textContent = `${media.count ?? 0} 项 · ${media.totalKB ?? 0} KB`;
     $('kpiMediaMeta').textContent =
@@ -111,6 +121,9 @@
       sessionList.appendChild(row);
     }
 
+    $('relayEventMeta').textContent = mode ?
+      `本地 ${relay.localSummaries} · 复用 ${relay.summaryCacheHits} · 续接成功 ${relay.continued}` : '最近 15 条';
+    const sources = { local: '本地', cache: '复用' };
     const rBody = $('relayEventBody');
     rBody.textContent = '';
     const rEvents = Array.isArray(data.recentRelayEvents) ? data.recentRelayEvents : [];
@@ -122,6 +135,8 @@
       stTd.appendChild(categoryTag(ev.category || (ev.status < 300 ? 'ok' : 'other_err'), ev.status));
       tr.appendChild(stTd);
       tr.appendChild(el('td', 'mono', `${ev.rotated ? '轮换' : '保持'} / ${ev.retried ? '重试1' : '0'}`));
+      const saving = ev.beforeBytes ? ` −${Math.round(100 * (1 - ev.afterBytes / ev.beforeBytes))}%` : '';
+      tr.appendChild(el('td', 'mono', (sources[ev.summarySource] || '—') + saving));
       tr.appendChild(el('td', 'mono', ev.imagesConverted ? `+${ev.imagesConverted}` : ev.imagesFailed ? `失${ev.imagesFailed}` : '0'));
       tr.appendChild(el('td', 'mono', fmtMs(ev.ms)));
       rBody.appendChild(tr);
