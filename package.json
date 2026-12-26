@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-continuation",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Magpie gateway middleware, managed loopback relay, and monitoring page for continuing Pirten Responses conversations past 100 calls.",
   "type": "module",
   "license": "MIT",

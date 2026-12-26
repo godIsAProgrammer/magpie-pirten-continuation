@@ -32,6 +32,7 @@
 
   function categoryTag(cat, status) {
     if (cat === 'context') return el('span', 'tag err', '上下文过长');
+    if (cat === 'session_context') return el('span', 'tag err', '需新开会话');
     if (cat === 'turns') return el('span', 'tag err', '历史轮数超限');
     if (cat === 'timeout') return el('span', 'tag err', '504 超时');
     if (cat === 'response_failed') return el('span', 'tag err', '响应失败');
@@ -101,7 +102,7 @@
 
     $('kpiUsage').textContent = `${uc.ok ?? 0} / ${uc.total ?? 0}`;
     $('kpiUsageMeta').textContent =
-      `100次上限 ${uc.session100 ?? 0} · 图片拦截 ${uc.imageBlocked ?? 0} · 403 ${uc.noSub403 ?? 0} · 取消 ${uc.cancelled ?? 0}`;
+      `需新开会话 ${uc.sessionContext ?? 0} · 100次上限 ${uc.session100 ?? 0} · 图片拦截 ${uc.imageBlocked ?? 0} · 403 ${uc.noSub403 ?? 0} · 取消 ${uc.cancelled ?? 0}`;
 
     const sessionList = $('sessionList');
     sessionList.textContent = '';
@@ -122,7 +123,7 @@
     }
 
     $('relayEventMeta').textContent = mode ?
-      `原生压缩 ${relay.nativeCompactions ?? 0} · 超限摘要 ${relay.localSummaries} · 复用 ${relay.summaryCacheHits} · 续接成功 ${relay.continued}` : '最近 15 条';
+      `原生压缩 ${relay.nativeCompactions ?? 0} · 超限摘要 ${relay.localSummaries} · 复用 ${relay.summaryCacheHits} · 新会话重试 ${relay.sessionContextRetries ?? 0} · 续接成功 ${relay.continued}` : '最近 15 条';
     const sources = { native: '原生压缩', local: '本地', cache: '复用' };
     const rBody = $('relayEventBody');
     rBody.textContent = '';
@@ -134,7 +135,8 @@
       const stTd = el('td');
       stTd.appendChild(categoryTag(ev.category || (ev.status < 300 ? 'ok' : 'other_err'), ev.status));
       tr.appendChild(stTd);
-      tr.appendChild(el('td', 'mono', `${ev.rotated ? '轮换' : '保持'} / ${ev.retried ? '重试1' : '0'}`));
+      const session = ev.trigger === 'session_context' && ev.retried ? '新会话' : ev.rotated ? '轮换' : '保持';
+      tr.appendChild(el('td', 'mono', `${session} / ${ev.retried ? '重试1' : '0'}`));
       const saving = ev.beforeBytes ? ` −${Math.round(100 * (1 - ev.afterBytes / ev.beforeBytes))}%` : '';
       tr.appendChild(el('td', 'mono', (sources[ev.summarySource] || '—') + saving));
       tr.appendChild(el('td', 'mono', ev.imagesConverted ? `+${ev.imagesConverted}` : ev.imagesFailed ? `失${ev.imagesFailed}` : '0'));

@@ -23,6 +23,7 @@ test('buildSnapshot redacts secrets, full hashes, aliases, and raw session IDs',
     await writeFile(join(mediaDir, `${'b'.repeat(64)}.mp4`), Buffer.alloc(2048))
     await writeFile(join(mediaDir, `${'c'.repeat(64)}.mp3`), Buffer.alloc(1024))
     await writeFile(usageFile, [
+      JSON.stringify({ provider: 'pirten', status: 400, err: 'pirten: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续' }),
       JSON.stringify({ provider: 'pirten', t: '2026-12-25T12:44:20+08:00', status: 400, err: 'Pirten: 本站只收文本', session: 'raw-session-secret', up_parts: { images: 407124 }, ms: 120 }),
       JSON.stringify({ provider: 'pirten', t: '2026-12-25T12:55:46+08:00', status: 200, session: 'raw-session-2', up_parts: { images: 1308327 }, ms: 2500 }),
       JSON.stringify({ provider: 'other', t: '2026-12-25T12:56:00+08:00', status: 500, err: 'should ignore' }),
@@ -31,7 +32,7 @@ test('buildSnapshot redacts secrets, full hashes, aliases, and raw session IDs',
       providers: [{ id: 'pirten', key: 'sk-SUPERSECRETKEY', responses: 'http://127.0.0.1:18886/v1' }],
     }))
     const snap = buildSnapshot({
-      relayStatus: { ready: true, port: 18886, requests: 12, nativeCompactions: 2, rotations: 1, retries: 0 },
+      relayStatus: { ready: true, port: 18886, requests: 12, nativeCompactions: 2, rotations: 1, retries: 1, sessionContextRetries: 1 },
       recentEvents: [{ time: '2026-12-25T12:55:46Z', status: 200, category: 'ok', rotated: false, retried: false, imagesConverted: 1, imagesFailed: 0, ms: 50 }],
       config: { triggerTurns: 90, maxRetainedTurns: 14, rotateEvery: 90, port: 18886, visionMode: 'cache' },
       stateFile, mediaCacheDir: mediaDir, usageFile, providersFile,
@@ -45,7 +46,11 @@ test('buildSnapshot redacts secrets, full hashes, aliases, and raw session IDs',
     assert.equal(snap.sessions.maxCount, 85)
     assert.equal(snap.sessions.items[0].idShort, 'aaaaaaaa')
     assert.equal(snap.sessions.items[0].state, 'near')
-    assert.equal(snap.usage.counts.total, 2)
+    assert.equal(snap.usage.counts.total, 3)
+    assert.equal(snap.usage.counts.sessionContext, 1)
+    assert.equal(snap.usage.recent.at(-1).category, 'session_context')
+    assert.equal(snap.relay.sessionContextRetries, 1)
+    assert.doesNotMatch(serialized, /250K/)
     assert.equal(snap.usage.counts.imageBlocked, 1)
     assert.equal(snap.usage.counts.ok, 1)
     assert.equal(snap.mediaCache.count, 2)

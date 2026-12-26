@@ -34,6 +34,7 @@ const run = (...args) => execFileSync('magpie', args, {
 })
 const calls = []
 const otherCalls = []
+const restoredSessions = []
 const upstream = createServer(async (req, res) => {
   let raw = ''
   req.setEncoding('utf8')
@@ -47,6 +48,14 @@ const upstream = createServer(async (req, res) => {
     usage: { input_tokens: 10, output_tokens: 1 } }
   if (body.instructions === 'limited' && body.input.filter(x => x.role === 'assistant').length >= 100) {
     return res.writeHead(400).end(JSON.stringify({ error: { message: '当前会话已达 100 轮上限' } }))
+  }
+  if (body.instructions === 'restored-limit') {
+    restoredSessions.push(req.headers.session_id)
+    if (req.headers.session_id === restoredSessions[0]) {
+      return res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({
+        error: { code: 'invalid_request_error', message: 'pirten: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续（此前已完成的轮次会自动保留计入通过率）' },
+      }))
+    }
   }
   res.writeHead(200, { 'content-type': 'text/event-stream' })
   const emit = event => res.write('event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n')
@@ -183,6 +192,24 @@ try {
     assert.equal((await health()).requests, relayBeforeOther.requests)
     assert.doesNotMatch(run('plugin', 'list'), /pirten-compact /)
     console.log('Other provider used its own compaction and chat without contacting the Pirten relay')
+
+    const refused = await health()
+    const resumed = await send([item, message('user', 'resume')], 'restored-limit')
+    assert.match(resumed, /response.completed/)
+    assert.doesNotMatch(resumed, /250K/)
+    assert.equal(restoredSessions.length, 2)
+    assert.ok(restoredSessions[0] && restoredSessions[1])
+    assert.notEqual(restoredSessions[0], restoredSessions[1])
+    assert.deepEqual(calls.at(-1).input, calls.at(-2).input)
+    assert.match(JSON.stringify(calls.at(-1).input), /本地规则摘要/)
+    const recovered = await health()
+    assert.equal(recovered.requests, refused.requests + 1)
+    assert.equal(recovered.attempts, refused.attempts + 2)
+    assert.equal(recovered.sessionContextRetries, refused.sessionContextRetries + 1)
+    assert.equal(recovered.continued, refused.continued + 1)
+    assert.equal(recovered.localSummaries, refused.localSummaries)
+    assert.equal(recovered.recentEvents[0].trigger, 'session_context')
+    console.log('Restored checkpoint → 250K → new session → completed in one client request')
   }
   // A warm Bun connection used to resend a POST internally after partial output.
   // Count actual vendor calls, since the relay cannot see a transport-level replay.

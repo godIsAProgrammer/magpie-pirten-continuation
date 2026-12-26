@@ -186,7 +186,7 @@ function checkpoint(items) {
 }
 
 // Shared with the relay so both paths agree on tool pairs and model turns.
-function safeCut(input, start, retain, completeResults) {
+function scanHistory(input, start) {
   var pending = Object.create(null);
   var seen = Object.create(null);
   var pendingCount = 0;
@@ -211,9 +211,26 @@ function safeCut(input, start, retain, completeResults) {
       pendingCount--;
     }
   }
+  return { safe: safe, flags: flags, pending: pendingCount };
+}
+
+// Even a single restored checkpoint can start a new session. References to
+// previous items and unmatched tools require the old session.
+export function canStartSession(input) {
+  if (typeof input === 'string') return Boolean(input.trim());
+  if (!Array.isArray(input) || !input.length) return false;
+  var history = scanHistory(input, 0);
+  return Boolean(history && !history.pending);
+}
+
+function safeCut(input, start, retain, completeResults) {
+  var history = scanHistory(input, start);
+  if (!history) return null;
+  var safe = history.safe;
+  var flags = history.flags;
   var suffixTurns = [];
   suffixTurns[input.length] = 0;
-  for (i = input.length - 1; i >= start; i--) {
+  for (var i = input.length - 1; i >= start; i--) {
     suffixTurns[i] = suffixTurns[i + 1] + (flags[i] && !flags[i + 1] ? 1 : 0);
   }
   var cut = start;
@@ -229,7 +246,7 @@ function safeCut(input, start, retain, completeResults) {
   // contiguous model response. This may retain a few extra complete tool turns.
   while (cut > start && (!safe[cut] || (flags[cut - 1] && flags[cut]))) cut--;
   if (cut <= start || cut >= input.length) return null;
-  return { cut: cut, retained: suffixTurns[cut], pending: pendingCount };
+  return { cut: cut, retained: suffixTurns[cut], pending: history.pending };
 }
 
 export function summaryCut(input, keep) {
