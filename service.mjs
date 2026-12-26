@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { createRedactor } from './pirten-continuation.middleware.js'
 import { createRelay } from './lib/relay.mjs'
 import { createMediaConverter } from './lib/media.mjs'
 import { buildSnapshot, writeDataScriptAtomic } from './lib/status-snapshot.mjs'
@@ -13,7 +14,6 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const DATA_JS_PATH = join(HERE, 'page', 'data.js')
 const DEFAULT_UPSTREAM = 'https://free.pirten.com/v1'
 const DEFAULT_PORT = 18886
-const DEFAULT_ROTATE_EVERY = 90
 const DEFAULT_VISION_MODE = 'cache'
 
 function normalizeServiceOptions(raw = {}) {
@@ -23,29 +23,23 @@ function normalizeServiceOptions(raw = {}) {
     return Number.isSafeInteger(n) && n >= min && n <= max ? n : fallback
   }
   const visionMode = ['off', 'cache', 'ocr', 'magpie', 'auto'].includes(source.visionMode) ? source.visionMode : DEFAULT_VISION_MODE
-  const upstreamBase = typeof source.upstreamBase === 'string' && source.upstreamBase.trim() ? source.upstreamBase.trim() : DEFAULT_UPSTREAM
-  let upstreamLabel = `${DEFAULT_UPSTREAM}/responses`
-  try {
-    const u = new URL(upstreamBase)
-    upstreamLabel = `${u.origin}${u.pathname.replace(/\/+$/, '') || '/v1'}/responses`
-  } catch { /* relay will validate */ }
+  const upstreamBase = source.upstreamBase === undefined ? DEFAULT_UPSTREAM : source.upstreamBase
   return {
     enabled: source.enabled !== false,
+    providerIds: source.providerIds,
+    providerUpstreams: source.providerUpstreams,
+    redactPatterns: source.redactPatterns,
+    ruleCounts: createRedactor(source).config,
     redactSecrets: source.redactSecrets !== false,
     redactTerms: source.redactTerms,
     summaryMode: source.summaryMode === 'off' ? 'off' : 'local',
-    triggerTurns: num(source.triggerTurns, 90, 2, 99),
     maxRetainedTurns: num(source.maxRetainedTurns, 14, 1, 98),
-    rotateEvery: num(source.rotateEvery, DEFAULT_ROTATE_EVERY, 1, 99),
     port: num(source.port, DEFAULT_PORT, 1, 65535),
     visionMode,
     upstreamBase,
-    upstreamLabel,
-    stripContinuationFields: source.stripContinuationFields === true,
-    rotatePromptCacheKey: source.rotatePromptCacheKey === true,
     stateFile: typeof source.stateFile === 'string' && source.stateFile.trim()
       ? source.stateFile.trim()
-      : join(homedir(), '.config', 'magpie', 'pirten-continuation', 'sessions.json'),
+      : join(homedir(), '.config', 'magpie', 'pirten-continuation', 'request-counts.json'),
     mediaCacheDir: typeof source.mediaCacheDir === 'string' && source.mediaCacheDir.trim()
       ? source.mediaCacheDir.trim()
       : join(homedir(), '.config', 'magpie', 'pirten-continuation', 'media'),
@@ -128,7 +122,7 @@ async function startMonitorService(rawOptions = {}) {
       }
       const candidate = createRelay({
         ...config,
-        mediaConverter: createMediaConverter({ mode: config.visionMode, mediaCacheDir: config.mediaCacheDir }),
+        mediaConverter: createMediaConverter({ mode: config.visionMode, mediaCacheDir: config.mediaCacheDir, providerIds: config.providerIds }),
         onEvent(event) {
           recentEvents.unshift(event)
           if (recentEvents.length > 30) recentEvents.length = 30
@@ -169,7 +163,13 @@ async function startMonitorService(rawOptions = {}) {
     timer = setTimeout(refresh, 3000)
     timer.unref?.()
   }
-  await attachOrStart()
+  try {
+    await attachOrStart()
+  } catch (error) {
+    // Don't leave a stale ready banner after a configuration or startup error.
+    flushSnapshot({ ready: false, port: config.port })
+    throw error
+  }
   schedule()
 
   activeController = {

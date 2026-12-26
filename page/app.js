@@ -32,6 +32,7 @@
 
   function categoryTag(cat, status) {
     if (cat === 'context') return el('span', 'tag err', '上下文过长');
+    if (cat === 'context_near') return el('span', 'tag warn', '接近上下文上限');
     if (cat === 'session_context') return el('span', 'tag err', '需新开会话');
     if (cat === 'turns') return el('span', 'tag err', '历史轮数超限');
     if (cat === 'timeout') return el('span', 'tag err', '504 超时');
@@ -41,7 +42,7 @@
     if (cat === 'incomplete') return el('span', 'tag warn', '未完成');
     if (cat === 'interrupted') return el('span', 'tag warn', '流式中断');
     if (cat === 'ok') return el('span', 'tag ok', `${status} 正常`);
-    if (cat === 'session_100') return el('span', 'tag err', '400 100次上限');
+    if (cat === 'session_100' || cat === 'call_limit') return el('span', 'tag err', '累计调用上限');
     if (cat === 'sensitive_blocked') return el('span', 'tag err', '敏感内容拦截');
     if (cat === 'image_blocked') return el('span', 'tag err', '400 图片拦截');
     if (cat === 'no_subscription') return el('span', 'tag warn', '403 无订阅');
@@ -62,40 +63,51 @@
     relayPill.textContent = relay.ready ? `中继运行中 :${relay.port}` : '中继未就绪';
     relayPill.className = `pill ${relay.ready ? 'on' : 'off'}`;
 
+    const providers = routing.providers || [];
+    const active = providers.filter(p => p.configured);
+    const connected = active.filter(p => p.routedToRelay && p.upstreamReady && p.loaded);
     const routePill = $('routePill');
-    if (routing.routedToRelay === true) {
-      routePill.textContent = 'pirten 已接入中继';
-      routePill.className = 'pill on';
-    } else if (routing.routedToRelay === false) {
-      routePill.textContent = 'pirten 未指向中继';
-      routePill.className = 'pill warn';
-    } else {
-      routePill.textContent = '路由状态未知';
-      routePill.className = 'pill';
+    routePill.textContent = routing.routedToRelay == null ? '路由状态未知' :
+      active.length ? '已接入 ' + connected.length + ' / ' + active.length : '尚未配置供应商';
+    routePill.className = 'pill ' + (routing.routedToRelay ? 'on' : 'warn');
+    const mode = relay.summaryMode === 'local';
+    const policy = mode ? '本地摘要 · 保留近期 ' + (cfg.maxRetainedTurns ?? 14) + ' 轮' :
+      '本地摘要关闭';
+    $('subtitle').textContent = policy + ' · 中继 ' + (relay.version || '—') + ' · 更新于 ' + fmtTime(data.generatedAt);
+
+    const warnings = [];
+    if (!relay.ready) warnings.push('本地中继尚未就绪。');
+    if (!providers.length) warnings.push('没有启用的供应商。');
+    if (cfg.invalidProviders) warnings.push('已忽略 ' + cfg.invalidProviders + ' 个重复或无效的供应商 ID。');
+    if (cfg.invalidUpstreams) warnings.push('请检查 providerUpstreams 里的 ' + cfg.invalidUpstreams + ' 个无效或未启用的上游配置。');
+    if (cfg.invalidTerms || cfg.invalidPatterns) warnings.push('已忽略 ' + (cfg.invalidTerms || 0) + ' 条无效词条和 ' + (cfg.invalidPatterns || 0) + ' 条无效正则。');
+    const routes = $('providerList');
+    routes.textContent = '';
+    for (const p of providers) {
+      const row = el('div', 'provider-row');
+      const ready = p.routedToRelay && p.upstreamReady && p.loaded;
+      const state = !p.configured ? (p.routedToRelay === null ? '状态未知' : '未添加') :
+        !p.upstreamReady ? '上游未配置或地址无效' : !p.loaded ? '中继未加载' : !p.routedToRelay ? '未指向中继' : '已接入';
+      row.appendChild(el('strong', 'mono', p.id));
+      row.appendChild(el('span', 'tag ' + (ready ? 'ok' : p.configured ? 'warn' : ''), state));
+      row.appendChild(el('span', 'mono route-url', p.expected));
+      routes.appendChild(row);
+      if (p.configured && !p.upstreamReady) warnings.push('请检查 ' + p.id + ' 的上游地址。');
+      else if (p.configured && !p.loaded) warnings.push('当前中继尚未加载 ' + p.id + '，请核对中继版本和配置。');
+      else if (p.configured && !p.routedToRelay) warnings.push(p.id + ' 的本地摘要尚未接入。');
     }
-
-    const mode = relay.summaryMode === 'local' ? '仅本地摘要' : '';
-    const policy = mode ? `${mode} · 保留近期 ${cfg.maxRetainedTurns ?? 14} 轮` : `折叠阈值 ${cfg.triggerTurns ?? 90}→${cfg.maxRetainedTurns ?? 14}`;
-    $('subtitle').textContent =
-      `${policy} · 轮换阈值 ${cfg.rotateEvery ?? 90} · 图片策略 ${cfg.visionMode || 'cache'} · 更新于 ${fmtTime(data.generatedAt)}`;
-
     const notice = $('noticeBanner');
-    if (routing.routedToRelay === false) {
-      notice.hidden = false;
-      notice.textContent = `当前 pirten 供应商指向 ${routing.endpointLabel || '非本地地址'}，尚未切到 http://127.0.0.1:${relay.port || 18886}/v1。`;
-    } else if (!relay.ready) {
-      notice.hidden = false;
-      notice.textContent = '本地中继尚未处于就绪状态；可在 Magpie 插件列表重启本插件或查看日志。';
-    } else {
-      notice.hidden = true;
-      notice.textContent = '';
-    }
+    notice.hidden = !warnings.length;
+    notice.textContent = warnings.join(' ');
+    $('kpiRedaction').textContent = String(relay.redactionHits ?? 0);
+    $('kpiRedactionMeta').textContent = '涉及 ' + (relay.redactedRequests ?? 0) + ' 个请求 · ' +
+      (cfg.termCount ?? 0) + ' 条词条 · ' + (cfg.patternCount ?? 0) + ' 条正则';
 
-    $('kpiSession').textContent = `${sessions.maxCount ?? 0} / ${cfg.rotateEvery ?? 90}`;
+    $('kpiSession').textContent = String(sessions.maxCount ?? 0);
     $('kpiSessionMeta').textContent = `持久化会话 ${sessions.total ?? 0} 个 · 当前并发 ${relay.active ?? 0}`;
 
-    $('kpiRelay').textContent = `${relay.requests ?? 0} / ${relay.rotations ?? 0}`;
-    $('kpiRelayMeta').textContent = `上限重试 ${relay.retries ?? 0} · 取消 ${relay.cancelled ?? 0} · 失败 ${relay.failed ?? 0}（超时 ${relay.timeouts ?? 0}） · 尝试 ${relay.attempts ?? 0}`;
+    $('kpiRelay').textContent = `${relay.requests ?? 0} / ${relay.retries ?? 0}`;
+    $('kpiRelayMeta').textContent = `识别超限 ${relay.limitsDetected ?? 0} · 取消 ${relay.cancelled ?? 0} · 失败 ${relay.failed ?? 0}（超时 ${relay.timeouts ?? 0}） · 尝试 ${relay.attempts ?? 0}`;
 
     $('kpiMedia').textContent = `${media.count ?? 0} 项 · ${media.totalKB ?? 0} KB`;
     $('kpiMediaMeta').textContent =
@@ -103,7 +115,7 @@
 
     $('kpiUsage').textContent = `${uc.ok ?? 0} / ${uc.total ?? 0}`;
     $('kpiUsageMeta').textContent =
-      `需新开会话 ${uc.sessionContext ?? 0} · 100次上限 ${uc.session100 ?? 0} · 敏感内容拦截 ${uc.sensitiveBlocked ?? 0} · 图片拦截 ${uc.imageBlocked ?? 0} · 403 ${uc.noSub403 ?? 0} · 取消 ${uc.cancelled ?? 0}`;
+      `历史轮数 ${uc.turns ?? 0} · 超长 ${uc.context ?? 0} · 接近上限 ${uc.contextNear ?? 0} · 需新开会话 ${uc.sessionContext ?? 0} · 累计调用上限 ${uc.session100 ?? 0} · 敏感内容拦截 ${uc.sensitiveBlocked ?? 0} · 图片拦截 ${uc.imageBlocked ?? 0} · 403 ${uc.noSub403 ?? 0} · 取消 ${uc.cancelled ?? 0}`;
 
     const sessionList = $('sessionList');
     sessionList.textContent = '';
@@ -113,18 +125,13 @@
       const row = el('div', 'session-row');
       const top = el('div', 'session-top');
       top.appendChild(el('span', 'mono', `#${s.idShort}`));
-      top.appendChild(el('span', 'mono', `${s.count} / ${s.rotateEvery}（余 ${s.remaining}）`));
-      const track = el('div', 'bar-track');
-      const fill = el('div', `bar-fill ${s.state === 'rotate' ? 'rotate' : s.state === 'near' ? 'near' : ''}`);
-      fill.style.width = `${Math.min(100, Math.round((s.ratio || 0) * 100))}%`;
-      track.appendChild(fill);
+      top.appendChild(el('span', 'mono', s.count + ' 次'));
       row.appendChild(top);
-      row.appendChild(track);
       sessionList.appendChild(row);
     }
 
-    $('relayEventMeta').textContent = mode ?
-      `原生压缩 ${relay.nativeCompactions ?? 0} · 超限摘要 ${relay.localSummaries} · 复用 ${relay.summaryCacheHits} · 新会话重试 ${relay.sessionContextRetries ?? 0} · 续接成功 ${relay.continued}` : '最近 15 条';
+    $('relayEventMeta').textContent =
+      `原生压缩 ${relay.nativeCompactions ?? 0} · 超限摘要 ${relay.localSummaries} · 复用 ${relay.summaryCacheHits} · 重试成功 ${relay.retrySucceeded ?? 0} · 重试失败 ${relay.retryFailed ?? 0} · 重试取消 ${relay.retryCancelled ?? 0}`;
     const sources = { native: '原生压缩', local: '本地', cache: '复用' };
     const rBody = $('relayEventBody');
     rBody.textContent = '';
@@ -133,13 +140,14 @@
     for (const ev of rEvents) {
       const tr = el('tr');
       tr.appendChild(el('td', 'mono', fmtTime(ev.time)));
+      tr.appendChild(el('td', 'mono', ev.provider || 'pirten'));
       const stTd = el('td');
       stTd.appendChild(categoryTag(ev.category || (ev.status < 300 ? 'ok' : 'other_err'), ev.status));
       tr.appendChild(stTd);
-      const session = ev.trigger === 'session_context' && ev.retried ? '新会话' : ev.rotated ? '轮换' : '保持';
-      tr.appendChild(el('td', 'mono', `${session} / ${ev.retried ? '重试1' : '0'}`));
+      tr.appendChild(el('td', 'mono', ev.retried ? '1' : '0'));
       const saving = ev.beforeBytes ? ` −${Math.round(100 * (1 - ev.afterBytes / ev.beforeBytes))}%` : '';
       tr.appendChild(el('td', 'mono', (sources[ev.summarySource] || '—') + saving));
+      tr.appendChild(el('td', 'mono', String(ev.redactionHits ?? 0)));
       tr.appendChild(el('td', 'mono', ev.imagesConverted ? `+${ev.imagesConverted}` : ev.imagesFailed ? `失${ev.imagesFailed}` : '0'));
       tr.appendChild(el('td', 'mono', fmtMs(ev.ms)));
       rBody.appendChild(tr);
@@ -152,6 +160,7 @@
     for (const ev of uEvents) {
       const tr = el('tr');
       tr.appendChild(el('td', 'mono', fmtTime(ev.time)));
+      tr.appendChild(el('td', 'mono', ev.provider || 'pirten'));
       const stTd = el('td');
       stTd.appendChild(categoryTag(ev.category, ev.status));
       tr.appendChild(stTd);
@@ -165,13 +174,11 @@
     grid.textContent = '';
     const pairs = [
       ['中继版本', relay.version || '未知'],
-      ['上游地址', cfg.upstreamLabel || '—'],
-      ['监听地址', `http://127.0.0.1:${relay.port || cfg.port || 18886}/v1`],
-      ['当前 pirten 地址', routing.endpointLabel || '—'],
+      ['供应商白名单', (cfg.providerIds || []).join('、') || '无'],
+      ['有效词条 / 正则', (cfg.termCount ?? 0) + ' / ' + (cfg.patternCount ?? 0)],
+      ['忽略词条 / 正则', (cfg.invalidTerms ?? 0) + ' / ' + (cfg.invalidPatterns ?? 0)],
       ['常见密钥脱敏', cfg.redactSecrets ? '开启' : '关闭'],
       ['图片预处理模式', cfg.visionMode || 'cache'],
-      ['stripContinuationFields', String(Boolean(cfg.stripContinuationFields))],
-      ['rotatePromptCacheKey', String(Boolean(cfg.rotatePromptCacheKey))],
     ];
     for (const [k, v] of pairs) {
       const item = el('div', 'kv-item');

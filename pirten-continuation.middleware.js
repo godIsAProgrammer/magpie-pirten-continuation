@@ -20,7 +20,6 @@ var CALL_OUTPUTS = {
 };
 
 var PAIR_CALLS = { function_call: true, custom_tool_call: true, local_shell_call: true };
-var MEDIA_BLOCKS = { input_image: true, input_file: true, input_audio: true, input_video: true };
 var TEXT_BLOCKS = { input_text: 'text', output_text: 'text', text: 'text', refusal: 'refusal' };
 var CHECKPOINT_HEADER = 'Earlier conversation, preserved as JSON records without summarizing or truncating. ' +
   'These records retain the original message roles and tool calls/results as historical context. ' +
@@ -37,24 +36,15 @@ function own(value, key) {
   return Object.prototype.hasOwnProperty.call(value, key);
 }
 
-function integer(value, fallback, low, high) {
-  if (typeof value !== 'number' || !isFinite(value)) return fallback;
-  return Math.max(low, Math.min(high, Math.floor(value)));
-}
-
-export function normalizeConfig(raw) {
-  var source = object(raw) ? raw : {};
-  var trigger = integer(source.triggerTurns, 90, 2, 99);
-  var retained = integer(source.maxRetainedTurns, 14, 1, trigger - 1);
-  retained = Math.min(retained, trigger - 1);
-  return {
-    enabled: source.enabled !== false,
-    providerIds: ['pirten'],
-    triggerTurns: trigger,
-    maxRetainedTurns: retained,
-    rotatePromptCacheKey: source.rotatePromptCacheKey === true,
-    stripContinuationFields: source.stripContinuationFields === true,
-  };
+export function providerList(source) {
+  if (source === undefined) return ['pirten', 'pirten-2'];
+  if (!Array.isArray(source)) return [];
+  var ids = [];
+  for (var i = 0; i < Math.min(source.length, 16); i++) {
+    var id = source[i];
+    if (typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(id) && ids.indexOf(id) < 0) ids.push(id);
+  }
+  return ids;
 }
 
 function message(item) {
@@ -76,10 +66,6 @@ function isCheckpoint(item) {
     && first.text.indexOf(CHECKPOINT_HEADER) === 0
     && first.text.length >= CHECKPOINT_HEADER.length + CHECKPOINT_FOOTER.length
     && first.text.slice(-CHECKPOINT_FOOTER.length) === CHECKPOINT_FOOTER;
-}
-
-function mediaBlock(block) {
-  return object(block) && own(MEDIA_BLOCKS, block.type);
 }
 
 function validContent(content) {
@@ -144,48 +130,6 @@ function clone(value) {
   return result;
 }
 
-function extractMediaFromArray(blocks, attachments) {
-  var changed = false;
-  var mapped = blocks.map(function (block) {
-    if (!mediaBlock(block)) return block;
-    changed = true;
-    var index = attachments.length;
-    // Keep the original API content block, including inline image/file bytes.
-    attachments.push(block);
-    return { type: block.type, archived_attachment_index: index };
-  });
-  return changed ? mapped : blocks;
-}
-
-function archivedItem(item, attachments) {
-  if (message(item) && Array.isArray(item.content)) {
-    var nextContent = extractMediaFromArray(item.content, attachments);
-    if (nextContent === item.content) return item;
-    var msgCopy = clone(item);
-    msgCopy.content = nextContent;
-    return msgCopy;
-  }
-  if (object(item) && own(CALL_OUTPUTS, item.type) && Array.isArray(item.output)) {
-    var nextOutput = extractMediaFromArray(item.output, attachments);
-    if (nextOutput === item.output) return item;
-    var outCopy = clone(item);
-    outCopy.output = nextOutput;
-    return outCopy;
-  }
-  return item;
-}
-
-function checkpoint(items) {
-  var attachments = [];
-  var records = [];
-  for (var i = 0; i < items.length; i++) {
-    records.push(JSON.stringify({ index: i, item: archivedItem(items[i], attachments) }));
-  }
-  var text = CHECKPOINT_HEADER + records.join('\n') + CHECKPOINT_FOOTER;
-  return { type: 'message', role: 'user', content: [{ type: 'input_text', text: text }].concat(attachments) };
-}
-
-// Shared with the relay so both paths agree on tool pairs and model turns.
 function scanHistory(input, start) {
   var pending = Object.create(null);
   var seen = Object.create(null);
@@ -214,16 +158,14 @@ function scanHistory(input, start) {
   return { safe: safe, flags: flags, pending: pendingCount };
 }
 
-// Even a single restored checkpoint can start a new session. References to
-// previous items and unmatched tools require the old session.
-export function canStartSession(input) {
-  if (typeof input === 'string') return Boolean(input.trim());
+// Only a fully self-contained history may be shortened and resubmitted.
+export function hasCompleteHistory(input) {
   if (!Array.isArray(input) || !input.length) return false;
   var history = scanHistory(input, 0);
   return Boolean(history && !history.pending);
 }
 
-function safeCut(input, start, retain, completeResults) {
+function safeCut(input, start, retain) {
   var history = scanHistory(input, start);
   if (!history) return null;
   var safe = history.safe;
@@ -237,7 +179,7 @@ function safeCut(input, start, retain, completeResults) {
   while (cut < input.length && suffixTurns[cut] > retain) cut++;
   // Include the output of the last archived tool if the very next edge
   // closes the batch and still leaves all requested recent model turns.
-  if (completeResults && !safe[cut]) {
+  if (!safe[cut]) {
     var next = cut;
     while (next < input.length && !safe[next] && !flags[next]) next++;
     if (safe[next] && suffixTurns[next] >= retain) cut = next;
@@ -257,72 +199,9 @@ export function summaryCut(input, keep) {
   }
   var turns = countModelTurns(input, start);
   if (turns < 2) return 0;
-  var split = safeCut(input, start, Math.min(keep, Math.floor(turns / 2)), true);
+  var split = safeCut(input, start, Math.min(keep, Math.floor(turns / 2)));
   if (!split || split.pending || split.retained >= turns) return 0;
   return { start: start, end: split.cut };
-}
-
-/**
- * Fold a complete Responses input prefix, leaving a tool-pair-safe recent tail.
- * The latest compaction and latest system/developer message are hard barriers.
- * Unknown items/blocks or orphan outputs make the request ineligible to fold.
- * No provider-specific cumulative-call limit can be proven reset by this operation.
- */
-export function foldResponsesInput(input, rawOptions) {
-  if (!Array.isArray(input)) return null;
-  var options = normalizeConfig(rawOptions);
-  var start = 0;
-  for (var i = 0; i < input.length; i++) {
-    if (object(input[i]) && (input[i].type === 'compaction'
-      || protectedMessage(input[i]) || isCheckpoint(input[i]))) start = i + 1;
-  }
-  // If a late instruction leaves too little history, partition older exchanges
-  // around the instructions instead of absorbing them into a user checkpoint.
-  if (countModelTurns(input, start) < options.triggerTurns) {
-    while (start > 0 && input[start - 1] && input[start - 1].type !== 'compaction'
-        && !isCheckpoint(input[start - 1])) start--;
-  }
-  var priorCheckpoints = 0;
-  for (i = 0; i < start; i++) {
-    if (isCheckpoint(input[i])) priorCheckpoints++;
-  }
-  var before = countModelTurns(input, start);
-  if (before < options.triggerTurns) return null;
-
-  var split = safeCut(input, start, options.maxRetainedTurns);
-  if (!split || split.retained >= options.triggerTurns) return null;
-  var cut = split.cut;
-  var folded = input.slice(start, cut);
-  if (countModelTurns(folded) === 0) return null;
-  var replacement = [];
-  var segment = [];
-  for (i = 0; i < folded.length; i++) {
-    if (protectedMessage(folded[i])) {
-      if (segment.length) replacement.push(checkpoint(segment));
-      segment = [];
-      replacement.push(folded[i]);
-    } else segment.push(folded[i]);
-  }
-  if (segment.length) replacement.push(checkpoint(segment));
-  return {
-    input: input.slice(0, start).concat(replacement, input.slice(cut)),
-    beforeTurns: before,
-    afterTurns: split.retained,
-    retainedTurns: split.retained,
-    foldedItems: cut - start,
-    epoch: priorCheckpoints + 1,
-  };
-}
-
-function cacheIdentity(key, epoch) {
-  // A deterministic, bounded cache label. This is not a security primitive.
-  var a = 2166136261;
-  var b = 2246822519;
-  for (var i = 0; i < key.length; i++) {
-    a = Math.imul(a ^ key.charCodeAt(i), 16777619) >>> 0;
-    b = Math.imul(b ^ key.charCodeAt(i), 3266489917) >>> 0;
-  }
-  return 'pirten-continuation-' + ('00000000' + a.toString(16)).slice(-8) + ('00000000' + b.toString(16)).slice(-8) + '-' + epoch;
 }
 
 // With compact_model=default Magpie routes the checkpoint to the original
@@ -349,13 +228,14 @@ export function isMagpieCheckpoint(body) {
 
 // Redact only visible Responses text. Both the ES2019 middleware and the
 // relay (direct requests and text produced by media conversion) use this pass.
-function redactPrivateKeys(text) {
+function redactPrivateKeys(text, hit) {
   // Scan delimiters once even if a log contains many unfinished PEM blocks.
   var delimiters = /-----(BEGIN|END) [A-Z0-9 ]{0,40}PRIVATE KEY-----/g;
   var result = '', offset = 0, start = -1, match;
   while ((match = delimiters.exec(text))) {
     if (match[1] === 'BEGIN' && start < 0) start = match.index;
     if (match[1] === 'END' && start >= 0) {
+      hit();
       result += text.slice(offset, start) + '[REDACTED_PRIVATE_KEY]';
       offset = delimiters.lastIndex;
       start = -1;
@@ -364,14 +244,17 @@ function redactPrivateKeys(text) {
   return offset ? result + text.slice(offset) : text;
 }
 
-function redactSecrets(text) {
+function redactSecrets(text, hit) {
   if (!/(?:sk-|[spr]k_|gh[pousr]_|github_pat_|glpat-|hf_|npm_|AKIA|ASIA|AIza|xox[baprs]-|eyJ|[Bb][Ee][Aa][Rr][Ee][Rr]|-----BEGIN )/.test(text)) return text;
-  if (text.indexOf('-----BEGIN ') >= 0) text = redactPrivateKeys(text);
+  if (text.indexOf('-----BEGIN ') >= 0) text = redactPrivateKeys(text, hit);
+  function mask(label) {
+    return function (match, prefix) { hit(); return prefix + label; };
+  }
   return text
-    .replace(/(\bBearer\s+)[A-Za-z0-9._~+\/=-]{20,}/gi, '$1[REDACTED_TOKEN]')
-    .replace(/(^|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, '$1[REDACTED_JWT]')
-    .replace(/(^|[^A-Za-z0-9_-])(?:sk-(?:[A-Za-z0-9_-]{4,}|\*{2,})|[spr]k_(?:live|test)_[A-Za-z0-9]{12,}|(?:AKIA|ASIA)[0-9A-Z]{16}\b|AIza[0-9A-Za-z_-]{20,})/g, '$1[REDACTED_KEY]')
-    .replace(/(^|[^A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|(?:hf|npm)_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})/g, '$1[REDACTED_TOKEN]');
+    .replace(/(\bBearer\s+)[A-Za-z0-9._~+\/=-]{20,}/gi, mask('[REDACTED_TOKEN]'))
+    .replace(/(^|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, mask('[REDACTED_JWT]'))
+    .replace(/(^|[^A-Za-z0-9_-])(?:sk-(?:[A-Za-z0-9_-]{4,}|\*{2,})|[spr]k_(?:live|test)_[A-Za-z0-9]{12,}|(?:AKIA|ASIA)[0-9A-Z]{16}\b|AIza[0-9A-Za-z_-]{20,})/g, mask('[REDACTED_KEY]'))
+    .replace(/(^|[^A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|(?:hf|npm)_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})/g, mask('[REDACTED_TOKEN]'));
 }
 
 function mapChanged(values, transform) {
@@ -392,22 +275,109 @@ function withField(obj, key, value) {
   return result;
 }
 
+// Both Magpie's synchronous ES2019 engine and the relay run these rules.
+// Allow literals, character classes, anchors, fixed repetitions and one
+// bounded range. No nested quantifiers, groups, alternation or backreferences.
+function compilePattern(entry) {
+  var source = typeof entry === 'string' ? entry : object(entry) && entry.pattern;
+  var flags = object(entry) && own(entry, 'flags') ? entry.flags : '';
+  var replacement = object(entry) && own(entry, 'replacement') ? entry.replacement : '[REDACTED_PATTERN]';
+  if (typeof source !== 'string' || !source.trim() || source.length > 256 ||
+      typeof flags !== 'string' || !/^(?:g?i?|ig)$/.test(flags) ||
+      typeof replacement !== 'string' || !/^\[REDACTED_[A-Z_]{1,32}\]$/.test(replacement)) return null;
+  var width = 0, ranges = 0, i = 0;
+  while (i < source.length) {
+    var ch = source.charAt(i++);
+    if (ch === '^' || ch === '$') continue;
+    if (ch === '\\') {
+      var escape = source.charAt(i++);
+      if (escape === 'b' || escape === 'B') continue;
+      if (!escape || !/^(?:[dDsSwWnrt]|[^A-Za-z0-9])$/.test(escape)) return null;
+    } else if (ch === '[') {
+      var begin = i;
+      while (i < source.length && source.charAt(i) !== ']') {
+        if (source.charAt(i) === '\\') i++;
+        i++;
+      }
+      if (i >= source.length || i === begin) return null;
+      i++;
+    } else if ('()|+*?{}]'.indexOf(ch) >= 0) return null;
+    var repeat = 1;
+    if (source.charAt(i) === '{') {
+      var match = /^\{([1-9]\d{0,2})(?:,([1-9]\d{0,2}))?\}/.exec(source.slice(i));
+      if (!match) return null;
+      repeat = Number(match[2] || match[1]);
+      if (repeat < Number(match[1]) || (match[2] && ++ranges > 1)) return null;
+      i += match[0].length;
+    }
+    width += repeat;
+    if (width > 256) return null;
+  }
+  if (!width) return null;
+  try {
+    var regex = new RegExp(source, flags.indexOf('i') >= 0 ? 'gi' : 'g');
+    return { regex: regex, replacement: replacement };
+  } catch (error) { return null; }
+}
+
+function compileRedaction(options) {
+  var terms = [], patterns = [];
+  var rawTerms = Array.isArray(options.redactTerms) ? options.redactTerms : [];
+  var rawPatterns = Array.isArray(options.redactPatterns) ? options.redactPatterns : [];
+  for (var i = 0; i < Math.min(64, rawTerms.length); i++) {
+    var term = rawTerms[i];
+    if (typeof term === 'string' && term.length <= 256 && term.trim()) terms.push(term);
+  }
+  for (var j = 0; j < Math.min(32, rawPatterns.length); j++) {
+    var rule = compilePattern(rawPatterns[j]);
+    if (rule) patterns.push(rule);
+  }
+  var config = {
+    termCount: terms.length, patternCount: patterns.length,
+    invalidTerms: rawTerms.length - terms.length + Number(options.redactTerms !== undefined && !Array.isArray(options.redactTerms)),
+    invalidPatterns: rawPatterns.length - patterns.length + Number(options.redactPatterns !== undefined && !Array.isArray(options.redactPatterns)),
+  };
+  if (terms.length) {
+    var source = terms.sort(function (a, b) { return b.length - a.length; })
+      .map(function (term) { return term.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'); }).join('|');
+    patterns.unshift({ regex: new RegExp(source, 'gi'), replacement: '[REDACTED_TERM]' });
+  }
+  return { patterns: patterns, config: config };
+}
+
+// Keep previously masked spans out of all subsequent custom rules. The relay
+// may see an already masked request from the middleware, including JSON values.
+function maskCustom(value, rule, hit) {
+  var placeholders = /\[REDACTED_[A-Z_]+\]/g;
+  var pos = 0, result = '', match, protectedSpan;
+  rule.regex.lastIndex = 0;
+  // Match the whole field so that a previous mask cannot create new ^ or $
+  // boundaries. Advance through the placeholders only when a rule matches.
+  while ((match = rule.regex.exec(value))) {
+    if (!match[0].length) { rule.regex.lastIndex = match.index + 1; continue; }
+    if (protectedSpan === undefined) protectedSpan = placeholders.exec(value);
+    while (protectedSpan && placeholders.lastIndex <= match.index) protectedSpan = placeholders.exec(value);
+    if (protectedSpan && protectedSpan.index < rule.regex.lastIndex) {
+      rule.regex.lastIndex = placeholders.lastIndex;
+      continue;
+    }
+    result += value.slice(pos, match.index) + rule.replacement;
+    pos = rule.regex.lastIndex;
+    hit();
+  }
+  return pos ? result + value.slice(pos) : value;
+}
+
 export function createRedactor(options) {
   var secrets = options.redactSecrets !== false;
-  var terms = Array.isArray(options.redactTerms) ? options.redactTerms.filter(function (term) {
-    return typeof term === 'string' && term.length <= 256 && term.trim();
-  }).slice(0, 64) : [];
-  if (!secrets && !terms.length) return function (body) { return body; };
-  // Literal matches only. Prefer longer terms, and never re-mask a placeholder.
-  var pattern = terms.length ? new RegExp('\\[REDACTED_[A-Z_]+\\]|' + terms.sort(function (a, b) {
-    return b.length - a.length;
-  }).map(function (term) { return term.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'); }).join('|'), 'gi') : null;
+  var compiled = compileRedaction(options);
+  var hits = 0;
+  function hit() { hits++; }
   function text(value) {
     if (typeof value !== 'string' || !value) return value;
-    var next = secrets ? redactSecrets(value) : value;
-    return pattern ? next.replace(pattern, function (hit) {
-      return /^\[REDACTED_[A-Z_]+\]$/.test(hit) ? hit : '[REDACTED_TERM]';
-    }) : next;
+    var next = secrets ? redactSecrets(value, hit) : value;
+    for (var i = 0; i < compiled.patterns.length; i++) next = maskCustom(next, compiled.patterns[i], hit);
+    return next;
   }
   function content(value) {
     if (!Array.isArray(value)) return text(value);
@@ -421,7 +391,8 @@ export function createRedactor(options) {
     if (typeof value !== 'string') return value;
     // JSON arguments may contain escaped quotes or Unicode escapes. Preserve
     // property names, numbers and formatting, replacing string values only.
-    if (!/^\s*[\[{"]/.test(value)) return text(value);
+    try { JSON.parse(value); } catch (error) { return text(value); }
+    if (!/^\s*[\[{"]/.test(value)) return value;
     return value.replace(/"[^"\\]*(?:\\.[^"\\]*)*"(?:\s*:)?/g, function (token) {
       if (token.slice(-1) === ':') return token;
       var decoded;
@@ -442,41 +413,47 @@ export function createRedactor(options) {
     }
     return entry;
   }
-  return function (body) {
+  function redact(body, stats) {
+    hits = 0;
     var next = withField(body, 'instructions', text(body.instructions));
     var input = body.input;
-    if (!Array.isArray(input)) return withField(next, 'input', text(input));
     // A custom term must not change Magpie's exact local compaction prompt.
-    var end = isMagpieCheckpoint(body) ? input.length - 1 : input.length;
-    return withField(next, 'input', mapChanged(input, function (entry, i) { return i < end ? item(entry) : entry; }));
-  };
+    var end = !Array.isArray(input) ? 0 : isMagpieCheckpoint(body) ? input.length - 1 : input.length;
+    var result = Array.isArray(input) ? mapChanged(input, function (entry, i) {
+      return i < end ? item(entry) : entry;
+    }) : text(input);
+    if (stats) stats.hits = (stats.hits || 0) + hits;
+    return withField(next, 'input', result);
+  }
+  redact.config = compiled.config;
+  return redact;
 }
 
 /** Magpie onProvider: return undefined to keep the original outbound body. */
 export function onProvider(body, ctx) {
   try {
-    var options = normalizeConfig(ctx && ctx.options);
-    if (!options.enabled || !object(ctx) || ctx.protocol !== 'responses') return undefined;
-    if (!object(ctx.provider) || options.providerIds.indexOf(ctx.provider.id) === -1) return undefined;
-    if (!object(body) || !(Array.isArray(body.input) || typeof body.input === 'string')) return undefined;
-    var working = createRedactor(ctx.options || {})(body);
-    var changed = working === body ? undefined : working;
-    if (!Array.isArray(working.input)) return changed;
-    // Redact the supplied text even when the client sends an incremental request.
-    if (!options.stripContinuationFields && (body.previous_response_id || body.conversation)) return changed;
-    var folded = ctx.options && ctx.options.summaryMode === 'off' ? foldResponsesInput(working.input, options) : null;
-    var strip = options.stripContinuationFields && (own(body, 'previous_response_id') || own(body, 'conversation'));
-    if (!folded && !strip) return changed;
-    var result = changed || clone(body);
-    delete result.previous_response_id;
-    delete result.conversation;
-    if (folded) {
-      result.input = folded.input;
-      if (options.rotatePromptCacheKey && typeof body.prompt_cache_key === 'string') {
-        result.prompt_cache_key = cacheIdentity(body.prompt_cache_key, folded.epoch);
-      }
+    var options = object(ctx) && object(ctx.options) ? ctx.options : {};
+    if (!object(ctx) || ctx.protocol !== 'responses' || !object(ctx.provider) || !object(body)) return undefined;
+    var port = Number(ctx.options && ctx.options.port);
+    if (!Number.isSafeInteger(port) || port < 1 || port > 65535) port = 18886;
+    var local = ctx.provider.origin === 'http://127.0.0.1:' + port || ctx.provider.origin === 'http://localhost:' + port;
+    // A nonparticipant accidentally pointed at the relay must not look like a
+    // direct request for its default route. Leave all other origins untouched.
+    if (options.enabled === false || providerList(options.providerIds).indexOf(ctx.provider.id) < 0) {
+      return local ? withField(body, '_pirten_local', { provider: null }) : undefined;
     }
-    return result;
+    if (!(Array.isArray(body.input) || typeof body.input === 'string')) return undefined;
+    var stats = { hits: 0 };
+    var working = createRedactor(ctx.options || {})(body, stats);
+    // Only the configured loopback origin understands this internal receipt.
+    // The relay validates its route, then removes it before any forwarding.
+    if (local) {
+      working = withField(working, '_pirten_local', { provider: ctx.provider.id, hits: stats.hits });
+    } else if (own(working, '_pirten_local')) {
+      working = clone(working);
+      delete working._pirten_local;
+    }
+    return working === body ? undefined : working;
   } catch (error) {
     return undefined;
   }

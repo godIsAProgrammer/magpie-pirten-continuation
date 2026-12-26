@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** Standalone loopback relay CLI for continuing Pirten Responses conversations past 100 calls. */
+/** Standalone loopback relay CLI for Pirten Responses requests. */
 import { createRelay } from '../lib/relay.mjs'
 import { createMediaConverter } from '../lib/media.mjs'
 
@@ -13,8 +13,8 @@ function usage() {
 
 Start options:
   --upstream <url>          Upstream base URL (env PIRTEN_UPSTREAM_BASE, default https://free.pirten.com/v1)
+  --pirten-2-upstream <url> Independent pirten-2 base URL (env PIRTEN_2_UPSTREAM_BASE, no default)
   --port <n>                Loopback port to listen on (env PIRTEN_RELAY_PORT, default 18886)
-  --rotate-every <n>        Rotate session alias before request N+1 (env PIRTEN_ROTATE_EVERY, default 90)
   --state <path>            Session state JSON path (env PIRTEN_STATE_FILE)
   --vision <mode>           off | cache | ocr | magpie | auto (env PIRTEN_VISION_MODE, default cache)
   --summary-mode <mode>     local | off (default local)
@@ -73,21 +73,20 @@ async function runStatus(args) {
 
 async function runStart(args) {
   const flags = parseFlags(args, new Set([
-    '--upstream', '--port', '--rotate-every', '--state', '--vision',
+    '--upstream', '--pirten-2-upstream', '--port', '--state', '--vision',
     '--summary-mode', '--retain-turns',
     '--timeout-ms', '--max-body-bytes', '--max-image-bytes', '--max-media-bytes', '--media-cache-dir', '--magpie-bin', '--ocr-cache-dir',
   ]))
   const upstreamBase = flags['--upstream'] ?? nonemptyEnv('PIRTEN_UPSTREAM_BASE') ?? 'https://free.pirten.com/v1'
   const port = parseIntFlag('--port', String(flags['--port'] ?? nonemptyEnv('PIRTEN_RELAY_PORT') ?? '18886'), 1, 65535)
-  const rotateEvery = parseIntFlag('--rotate-every', String(flags['--rotate-every'] ?? nonemptyEnv('PIRTEN_ROTATE_EVERY') ?? '90'), 1, 99)
   const visionMode = flags['--vision'] ?? nonemptyEnv('PIRTEN_VISION_MODE') ?? 'cache'
   if (!VISION_MODES.has(visionMode)) {
     throw new Error(`--vision must be one of: ${Array.from(VISION_MODES).join(', ')}`)
   }
   const relayOptions = {
     upstreamBase,
+    providerUpstreams: { 'pirten-2': flags['--pirten-2-upstream'] ?? nonemptyEnv('PIRTEN_2_UPSTREAM_BASE') },
     port,
-    rotateEvery,
     summaryMode: flags['--summary-mode'] ?? 'local',
     maxRetainedTurns: parseIntFlag('--retain-turns', flags['--retain-turns'] ?? '14', 1, 98),
   }
@@ -110,7 +109,7 @@ async function runStart(args) {
   const upstreamUrl = new URL(upstreamBase)
   let logPath = upstreamUrl.pathname.replace(/\/+$/, '')
   if (logPath.endsWith('/responses')) logPath = logPath.slice(0, -'/responses'.length)
-  process.stdout.write(`pirten-relay listening on http://127.0.0.1:${address.port} -> ${upstreamUrl.origin}${logPath || '/v1'}/responses (rotateEvery=${rotateEvery}, vision=${visionMode}, summary=${relayOptions.summaryMode})\n`)
+  process.stdout.write(`pirten-relay listening on http://127.0.0.1:${address.port} -> ${upstreamUrl.origin}${logPath || '/v1'}/responses (vision=${visionMode}, summary=${relayOptions.summaryMode})\n`)
 
   let closing = false
   const shutdown = async () => {

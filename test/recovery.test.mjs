@@ -139,7 +139,7 @@ test('default recovery is local and keeps the full recent tool exchange', async 
 
 const event = obj => 'data: ' + JSON.stringify(obj) + '\n\n'
 const started = event({ type: 'response.created', response: { output: [] } })
-const failed = event({ type: 'response.failed', response: { error: { message: '当前会话已达 100 轮上限' } } })
+const failed = event({ type: 'response.failed', response: { error: { code: 'context_length_exceeded' } } })
 const sse = (res, text) => res.writeHead(200, { 'content-type': 'text/event-stream' }).end(text)
 
 const sessionLimit = 'pirten: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续（此前已完成的轮次会自动保留计入通过率）'
@@ -147,71 +147,42 @@ const sessionError = { error: { code: 'invalid_request_error', message: sessionL
   type: 'invalid_request_error' }, status: 400, type: 'error' }
 const wrapped = inner => JSON.stringify({ error: { message: JSON.stringify(inner), codexErrorInfo: 'other' }, willRetry: false })
 
-test('Pirten session context refusal starts one new upstream session with a shorter history', async t => {
-  const f = await setup(t, (res, n) => n === 1 ? res.writeHead(400).end(wrapped(sessionError)) : done(res))
-  const body = { ...original, prompt_cache_key: 'client' }
-  assert.match(await (await f.send(body)).text(), /response.completed/)
-  assert.equal(f.calls.length, 2)
-  const [first, retry] = f.calls
-  assert.notEqual(retry.headers.session_id, first.headers.session_id)
-  assert.equal(retry.headers['x-session-id'], retry.headers.session_id)
-  assert.equal(retry.body.prompt_cache_key, retry.headers.session_id)
-  assert.equal(retry.headers.authorization, first.headers.authorization)
-  assert.equal(retry.body.model, first.body.model)
-  assert.match(JSON.stringify(retry.body.input), /本地规则摘要/)
-  assert.deepEqual(retry.body.input.slice(-5), input.slice(-5))
-  const h = await f.health()
-  assert.equal(h.recentEvents[0].trigger, 'session_context')
-  assert.ok(h.recentEvents[0].afterBytes < h.recentEvents[0].beforeBytes)
-  assert.equal(h.sessionContextRetries, 1)
-  assert.equal(h.continued, 1)
-  await (await f.send(body)).text()
-  assert.equal(f.calls.length, 3)
-  assert.deepEqual(f.calls[2].body, retry.body)
-  assert.equal(f.calls[2].headers.session_id, retry.headers.session_id)
-})
-
-test('already compacted input can continue intact after a 250K refusal, even early in SSE', async t => {
-  const short = { ...original, input: [message('assistant', 'checkpoint'), message('user', 'continue')] }
-  for (const reject of [
-    res => res.writeHead(400).end(sessionLimit),
-    res => res.writeHead(400).end(JSON.stringify(sessionError)),
-    res => sse(res, started + event(sessionError)),
-    res => sse(res, started + event({ type: 'response.failed', response: sessionError })),
+test('explicit session limits pass through as text, JSON and SSE with or without a checkpoint', async t => {
+  for (const [status, wire] of [
+    [400, sessionLimit], [400, JSON.stringify(sessionError)], [400, wrapped(sessionError)],
+    [400, JSON.stringify({ error: { code: 'context_length_exceeded', message: sessionLimit } })],
+    [400, JSON.stringify({ error: { code: 'context_length_exceeded', message: '当前会话已达 100 轮上限' } })],
+    [200, started + event(sessionError)], [200, started + event({ type: 'response.failed', response: sessionError })],
+    [200, started + event({ type: 'response.failed', response: { error: { message: '当前会话已达 100 轮上限' } } })],
   ]) {
-    const f = await setup(t, (res, n) => n === 1 ? reject(res) : done(res))
-    assert.match(await (await f.send(short)).text(), /response.completed/)
+    const f = await setup(t, res => status === 200 ? sse(res, wire) : res.writeHead(status).end(wire))
+    for (const history of [original.input, [message('assistant', 'checkpoint'), message('user', 'resume')]]) {
+      const request = { ...original, input: history, prompt_cache_key: 'client-key' }
+      const r = await f.send(request)
+      assert.equal(r.status, status)
+      assert.equal(await r.text(), wire)
+      assert.deepEqual(f.calls.at(-1).body, request)
+      assert.equal(f.calls.at(-1).headers.session_id, 'fixture-session')
+    }
     assert.equal(f.calls.length, 2)
-    assert.deepEqual(f.calls[1].body, short)
-    assert.notEqual(f.calls[1].headers.session_id, f.calls[0].headers.session_id)
+    assert.equal(f.relay.status.retries, 0)
     assert.equal(f.relay.status.localSummaries, 0)
-    assert.equal(f.relay.status.continued, 1)
+    assert.equal(f.relay.status.summaryCacheHits, 0)
   }
 })
 
-test('parallel 250K rejections for one session reuse the same new session', async t => {
-  const pending = []
-  const f = await setup(t, (res, n) => {
-    if (n > 2) return done(res)
-    pending.push(res)
-    if (n === 2) for (const r of pending) r.writeHead(400).end(sessionLimit)
-  })
-  const responses = await Promise.all(['one', 'two'].map(async text =>
-    (await f.send({ ...original, input: text }, AbortSignal.timeout(5000))).text()))
-  for (const result of responses) assert.match(result, /response.completed/)
-  const ids = f.calls.map(call => call.headers.session_id)
-  assert.equal(ids.length, 4)
-  assert.equal(ids[0], ids[1])
-  assert.notEqual(ids[1], ids[2])
-  assert.equal(ids[2], ids[3])
-  assert.equal(f.relay.status.rotations, 1)
-  assert.equal(f.relay.status.sessionContextRetries, 2)
+test('parallel session refusals are returned once each, with client headers unchanged', async t => {
+  const f = await setup(t, res => res.writeHead(400).end(sessionLimit))
+  const results = await Promise.all(['one', 'two'].map(async text => (await f.send({ ...original, input: text })).text()))
+  assert.deepEqual(results, [sessionLimit, sessionLimit])
+  assert.deepEqual(f.calls.map(c => c.headers.session_id), ['fixture-session', 'fixture-session'])
+  assert.equal(f.relay.status.retries, 0)
 })
 
-test('a failed response after a session restart is not a successful continuation', async t => {
-  const f = await setup(t, (res, n) => n === 1 ? res.writeHead(400).end(sessionLimit) :
+test('a failed response after compression does not count as completed', async t => {
+  const f = await setup(t, (res, n) => n === 1 ? limit(res) :
     res.writeHead(200, { 'content-type': 'application/json' }).end('{"status":"failed"}'))
-  await (await f.send({ ...original, stream: false, input: [input.at(-1)] })).text()
+  await (await f.send({ ...original, stream: false })).text()
   assert.equal(f.calls.length, 2)
   const h = await f.health()
   assert.equal(h.continued, 0)
@@ -219,19 +190,17 @@ test('a failed response after a session restart is not a successful continuation
   assert.equal(h.recentEvents[0].category, 'response_failed')
 })
 
-test('session recovery stops after one refusal, shares the retry budget and never caches failure', async t => {
-  for (const first of [limit, res => res.writeHead(400).end(sessionLimit)]) {
-    const f = await setup(t, (res, n) => n === 1 ? first(res) : res.writeHead(400).end(sessionLimit))
-    const r = await f.send()
-    assert.equal(r.status, 400)
-    assert.equal(await r.text(), sessionLimit)
-    assert.equal(f.calls.length, 2)
-    assert.equal(f.relay.status.continued, 0)
-    assert.equal(f.relay.status.failed, 1)
-    assert.equal(f.relay.status.rotations, Number(first !== limit))
-    await (await f.send()).text()
-    assert.deepEqual(f.calls[2].body.input, input)
-  }
+test('context recovery followed by a session refusal stops and never caches failure', async t => {
+  const f = await setup(t, (res, n) => n === 1 ? limit(res) : res.writeHead(400).end(sessionLimit))
+  const r = await f.send()
+  assert.equal(r.status, 400)
+  assert.equal(await r.text(), sessionLimit)
+  assert.equal(f.calls.length, 2)
+  assert.equal(f.relay.status.continued, 0)
+  assert.equal(f.relay.status.failed, 1)
+  await (await f.send()).text()
+  assert.deepEqual(f.calls[2].body.input, input)
+  assert.equal(f.calls.length, 3)
 })
 
 test('no session restart on quoted text, unsafe history, other errors or committed output', async t => {
@@ -360,7 +329,7 @@ test('relay and native summaries work when network access is forbidden', async t
   assert.match(native, /current request/)
   assert.doesNotMatch(native, /sealed|system-only|developer-only/)
   const prepare = createSummaryCache({ maxRetainedTurns: 14 })
-  const result = prepare(original, 'test', 'test').compress('context')
+  const result = prepare(original, 'test', 'test').compress()
   assert.ok(result.after < result.before)
   assert.equal(fetch.mock.callCount(), 0)
 })
@@ -502,8 +471,8 @@ test('plain-text limits trigger one retry and malformed JSON or unrelated errors
     const body = await (await f.send()).text()
     const health = await f.health()
     assert.equal(health.recentEvents[0].trigger, reason)
-    assert.equal(f.calls.length, reason ? 2 : 1)
-    if (reason) assert.match(body, /response.completed/)
+    assert.equal(f.calls.length, reason === 'context' ? 2 : 1)
+    if (reason === 'context') assert.match(body, /response.completed/)
     else assert.equal(body, text)
   }
 })
@@ -598,4 +567,111 @@ test('an early sensitive rejection in SSE does not trigger a retry or expose err
   assert.equal(h.failed, 1)
   assert.equal(h.recentEvents[0].category, 'sensitive_blocked')
   assert.doesNotMatch(JSON.stringify(h), /private-detail/)
+})
+
+const callsLimit = 'pirten: 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响）'
+
+test('limit text in user quotations and unrelated codes is never replayed', async t => {
+  for (const error of [
+    { message: 'invalid field: 「' + callsLimit + '」' },
+    { message: '本会话累计调用已达 100 次上限是用户输入，参数无效' },
+    { message: callsLimit, code: 'insufficient_quota', type: 'invalid_request_error' },
+    { message: callsLimit, type: 'authentication_error' },
+    { message: callsLimit, param: 'input' },
+    { message: '当前会话已达 100 轮上限', code: 'insufficient_quota' },
+    { message: '当前会话已达 100 轮上限是示例文本' },
+    { message: callsLimit, status: 429 },
+  ]) {
+    const raw = JSON.stringify({ error })
+    const f = await setup(t, res => res.writeHead(400).end(raw))
+    assert.equal(await (await f.send()).text(), raw)
+    const h = await f.health()
+    assert.equal(f.calls.length, 1)
+    assert.equal(h.limitsDetected, 0)
+    assert.equal(h.recentEvents[0].category, 'other_err')
+  }
+})
+
+test('all retry paths require complete input including the prefix before a checkpoint', async t => {
+  const tails = [
+    [{ type: 'item_reference', id: 'old' }],
+    [{ type: 'function_call', call_id: 'pending', arguments: '{}' }],
+    [{ type: 'function_call_output', call_id: 'missing', output: 'ok' }],
+    [{ type: 'item_reference', id: 'old' }, { type: 'compaction', encrypted_content: 'opaque' }, ...input],
+    [{ type: 'compaction', encrypted_content: 'opaque' }, ...input],
+  ]
+  for (const wire of [callsLimit, sessionLimit, 'context_length_exceeded', '当前会话已达 100 轮上限']) {
+    const f = await setup(t, res => res.writeHead(400).end(wire))
+    for (const tail of tails) {
+      const r = await f.send({ ...original, input: [...input, ...tail] })
+      assert.equal(await r.text(), wire)
+    }
+    const h = await f.health()
+    assert.equal(f.calls.length, tails.length)
+    assert.equal(h.limitsDetected, tails.length)
+    assert.equal(h.retries, 0)
+    assert.equal(h.localSummaries, 0)
+    assert.equal(h.failed, tails.length)
+  }
+})
+
+test('each request counts a detected limit once, with confirmed retries distinct from failed retries', async t => {
+  const f = await setup(t, (res, n) => {
+    if (n === 2) return done(res)
+    if (n === 4) return res.writeHead(200, { 'content-type': 'application/json' }).end('{"status":"incomplete"}')
+    return limit(res)
+  })
+  for (const instructions of ['first', 'second', 'third']) await (await f.send({ ...original, instructions })).text()
+  const h = await f.health()
+  assert.equal(h.limitsDetected, 3)
+  assert.equal(h.localSummaries, 3)
+  assert.equal(h.retries, 3)
+  assert.equal(h.retrySucceeded, 1)
+  assert.equal(h.continued, 1)
+  assert.equal(h.retryFailed, 2)
+  assert.equal(h.retryCancelled, 0)
+  assert.equal(h.failed, 2)
+  assert.deepEqual(
+    h.recentEvents.map(e => e.trigger),
+    ['context', 'context', 'context']
+  )
+  assert.deepEqual(
+    h.recentEvents.map(e => e.category),
+    ['context', 'incomplete', 'ok']
+  )
+})
+
+test('standalone quota notice or error containing prior output never causes another POST', async t => {
+  for (const wire of [
+    '本会话累计调用已达 100 次上限',
+    JSON.stringify({ error: { message: callsLimit }, output_text: 'partial' }),
+    JSON.stringify({ error: { message: callsLimit }, response: { output: [{ type: 'function_call' }] } }),
+    JSON.stringify({ error: { message: callsLimit }, type: 'permission_error' }),
+  ]) {
+    const f = await setup(t, res => res.writeHead(400).end(wire))
+    assert.equal(await (await f.send()).text(), wire)
+    assert.equal(f.calls.length, 1)
+  }
+})
+
+test('cancelling a retry after a delta does not commit its summary or count a failed retry', async t => {
+  const f = await setup(t, (res, n) => {
+    if (n === 1) return limit(res)
+    if (n > 2) return done(res)
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write(event({ type: 'response.output_text.delta', delta: 'partial' }))
+  })
+  const controller = new AbortController()
+  const reply = await f.send(original, AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]))
+  assert.equal((await reply.body.getReader().read()).done, false)
+  controller.abort()
+  for (let i = 0; i < 50 && f.relay.status.active; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  const h = await f.health()
+  assert.equal(h.retryCancelled, 1)
+  assert.equal(h.retrySucceeded + h.retryFailed + h.failed, 0)
+  assert.equal(h.recentEvents[0].status, 499)
+  await (await f.send()).text()
+  assert.equal(f.calls.length, 3)
+  assert.deepEqual(f.calls[2].body.input, original.input)
+  assert.equal(f.relay.status.summaryCacheHits, 0)
 })

@@ -359,3 +359,18 @@ test('cache mode persists inline audio, video, and files with strict allowlists 
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('vision never loops back into pirten-2 or any explicitly scoped provider', async () => {
+  let calls = 0
+  for (const model of ['pirten-2/gpt-test', 'PIRTEN-2/gpt-test', 'partner/gpt-test']) {
+    const converter = createMediaConverter({
+      mode: 'magpie', providerIds: ['pirten', 'pirten-2', 'partner'],
+      getMagpieVisionModel: async () => model, runMagpieVision: async () => { calls++ },
+    })
+    const converted = await converter.convertBody({
+      input: [{ role: 'user', content: [{ type: 'input_image', image_url: TINY_PNG_URL }] }],
+    })
+    assert.equal(converted.failed, 1)
+  }
+  assert.equal(calls, 0)
+})

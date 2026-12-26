@@ -34,28 +34,31 @@ const run = (...args) => execFileSync('magpie', args, {
 })
 const calls = []
 const otherCalls = []
-const restoredSessions = []
+const secondCalls = []
+let badAuth = 0
+let restoredRefusals = 0
 const upstream = createServer(async (req, res) => {
   let raw = ''
   req.setEncoding('utf8')
   for await (const part of req) raw += part
   const body = JSON.parse(raw || '{}')
   if (!body.input) return res.writeHead(404).end()
-  if (req.url === '/other/v1/responses') otherCalls.push(body)
+  const secondary = req.url === '/secondary/v1/responses'
+  if (req.headers.authorization !== (secondary ? 'Bearer test-other' : 'Bearer test')) badAuth++
+  if (secondary) secondCalls.push(body)
+  else if (req.url === '/other/v1/responses') otherCalls.push(body)
   else calls.push(body)
   const reply = { object: 'response', id: 'resp_test', model: body.model, status: 'completed',
     output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }],
     usage: { input_tokens: 10, output_tokens: 1 } }
   if (body.instructions === 'limited' && body.input.filter(x => x.role === 'assistant').length >= 100) {
-    return res.writeHead(400).end(JSON.stringify({ error: { message: '当前会话已达 100 轮上限' } }))
+    return res.writeHead(400).end(JSON.stringify({ error: { code: 'context_length_exceeded' } }))
   }
   if (body.instructions === 'restored-limit') {
-    restoredSessions.push(req.headers.session_id)
-    if (req.headers.session_id === restoredSessions[0]) {
-      return res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({
-        error: { code: 'invalid_request_error', message: 'pirten: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续（此前已完成的轮次会自动保留计入通过率）' },
-      }))
-    }
+    restoredRefusals++
+    return res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({
+      error: { code: 'invalid_request_error', message: 'pirten: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续' },
+    }))
   }
   res.writeHead(200, { 'content-type': 'text/event-stream' })
   const emit = event => res.write('event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n')
@@ -108,17 +111,28 @@ try {
   writeFileSync(service, readFileSync(service, 'utf8').replace('https://free.pirten.com/v1', 'http://127.0.0.1:1/v1').replace('DEFAULT_PORT = 18886', 'DEFAULT_PORT = ' + port))
   const manifest = join(root, 'package.json')
   const pkg = JSON.parse(readFileSync(manifest))
-  Object.assign(pkg.magpie.options, { port, upstreamBase, redactTerms: ['private.example', 'CONTEXT'] })
+  const secondary = base.replace('/v1', '/pirten-2/v1')
+  Object.assign(pkg.magpie.options, {
+    port, upstreamBase, providerIds: ['pirten', 'pirten-2', 'misrouted'],
+    providerUpstreams: { 'pirten-2': upstreamBase.replace('/v1', '/secondary/v1') },
+    redactTerms: ['private.example', 'CONTEXT'], redactPatterns: ['DEMO-[0-9]{6}'],
+  })
   writeFileSync(manifest, JSON.stringify(pkg))
   run('provider', 'add', 'pirten', 'url=' + base, 'responses=' + base, 'key=test', 'models=gpt-test', 'list=off', 'patience=off')
   run('model', 'api', 'pirten/gpt-test', 'responses')
   run('provider', 'retries', 'pirten', 'count=0')
-  // Identical model names, different providers. Only Pirten uses the relay.
+  // Identical model names, with one direct provider and two relay routes.
   const direct = upstreamBase.replace('/v1', '/other/v1')
   run('provider', 'add', 'other', 'url=' + direct, 'responses=' + direct, 'key=test', 'models=gpt-test', 'list=off', 'patience=off')
   run('model', 'api', 'other/gpt-test', 'responses')
-  run('provider', 'add', 'pirten-2', 'url=' + direct, 'responses=' + direct, 'key=test-other', 'models=gpt-test', 'list=off', 'patience=off')
+  run('provider', 'add', 'pirten-2', 'url=' + secondary, 'responses=' + secondary, 'key=test-other', 'models=gpt-test', 'list=off', 'patience=off')
   run('model', 'api', 'pirten-2/gpt-test', 'responses')
+  run('provider', 'retries', 'pirten-2', 'count=0')
+  for (const id of ['misrouted', 'excluded']) {
+    run('provider', 'add', id, 'url=' + base, 'responses=' + base, 'key=wrong-route-' + id, 'models=gpt-test', 'list=off', 'patience=off')
+    run('model', 'api', id + '/gpt-test', 'responses')
+    run('provider', 'retries', id, 'count=0')
+  }
   await new Promise(resolve => relayReserve.close(resolve))
   run('plugin', 'add', root)
   run('plugin', 'options', pkg.name, JSON.stringify(pkg.magpie.options))
@@ -195,40 +209,78 @@ try {
     assert.doesNotMatch(run('plugin', 'list'), /pirten-compact /)
     console.log('Other provider used its own compaction and chat without contacting the Pirten relay')
 
-    const refused = await health()
-    const resumed = await send([item, message('user', 'resume')], 'restored-limit')
-    assert.match(resumed, /response.completed/)
-    assert.doesNotMatch(resumed, /250K/)
-    assert.equal(restoredSessions.length, 2)
-    assert.ok(restoredSessions[0] && restoredSessions[1])
-    assert.notEqual(restoredSessions[0], restoredSessions[1])
-    assert.deepEqual(calls.at(-1).input, calls.at(-2).input)
+    const beforeRefusal = await health()
+    const refusal = await fetch('http://' + addr + '/backend-api/codex/responses', {
+      method: 'POST', headers, signal: AbortSignal.timeout(6000),
+      body: JSON.stringify({ model: 'pirten/gpt-test', input: [item, message('user', 'resume')],
+        instructions: 'restored-limit', prompt_cache_key: headers.session_id, stream: true }),
+    })
+    assert.match(await refusal.text(), /250K/)
+    assert.equal(restoredRefusals, 1)
     assert.match(JSON.stringify(calls.at(-1).input), /本地规则摘要/)
-    const recovered = await health()
-    assert.equal(recovered.requests, refused.requests + 1)
-    assert.equal(recovered.attempts, refused.attempts + 2)
-    assert.equal(recovered.sessionContextRetries, refused.sessionContextRetries + 1)
-    assert.equal(recovered.continued, refused.continued + 1)
-    assert.equal(recovered.localSummaries, refused.localSummaries)
-    assert.equal(recovered.recentEvents[0].trigger, 'session_context')
-    console.log('Restored checkpoint → 250K → new session → completed in one client request')
+    const afterRefusal = await health()
+    assert.equal(afterRefusal.requests, beforeRefusal.requests + 1)
+    assert.equal(afterRefusal.attempts, beforeRefusal.attempts + 1)
+    assert.equal(afterRefusal.retries, beforeRefusal.retries)
+    assert.equal(afterRefusal.localSummaries, beforeRefusal.localSummaries)
+    assert.equal(afterRefusal.recentEvents[0].trigger, 'session_context')
+    console.log('Restored checkpoint and 250K refusal returned once without replay')
   }
   {
-    const marker = 'private.example ' + 'ghp_' + 'Q'.repeat(28)
-    const testInput = [message('user', marker)]
+    const marker = 'private.example ' + 'ghp_' + 'Q'.repeat(28) + ' DEMO-123456'
+    const sample = [message('user', marker)]
+    const masked = '[REDACTED_TERM] [REDACTED_TOKEN] [REDACTED_PATTERN]'
     const stats = await health()
     assert.equal(stats.version, pkg.version)
-    assert.match(await send(testInput, 'redaction'), /response.completed/)
-    assert.equal(calls.at(-1).input[0].content[0].text, '[REDACTED_TERM] [REDACTED_TOKEN]')
-    for (const provider of ['pirten-2', 'other']) {
-      assert.match(await send(testInput, 'redaction', provider), /response.completed/)
-      assert.equal(otherCalls.at(-1).input[0].content[0].text, marker)
-    }
+    assert.match(await send(sample, 'redaction'), /response.completed/)
+    assert.equal(calls.at(-1).input[0].content[0].text, masked)
+    const primaryCount = calls.length
+    assert.match(await send(sample, 'redaction', 'pirten-2'), /response.completed/)
+    assert.equal(secondCalls.length, 1)
+    assert.equal(secondCalls[0].input[0].content[0].text, masked)
+    assert.match(await send(sample, 'redaction', 'other'), /response.completed/)
+    assert.equal(otherCalls.at(-1).input[0].content[0].text, marker)
     const checked = await health()
-    assert.equal(checked.requests, stats.requests + 1)
-    assert.equal(checked.attempts, stats.attempts + 1)
-    assert.doesNotMatch(JSON.stringify(checked), /private\.example|ghp_/)
-    console.log('Pirten redaction verified, pirten-2 and other received unchanged text')
+    assert.equal(checked.requests, stats.requests + 2)
+    assert.equal(checked.attempts, stats.attempts + 2)
+    assert.equal(checked.redactionHits, stats.redactionHits + 6)
+    assert.equal(checked.redactedRequests, stats.redactedRequests + 2)
+    assert.equal(checked.recentEvents[0].provider, 'pirten-2')
+    assert.equal(checked.recentEvents[0].redactionHits, 3)
+    assert.doesNotMatch(JSON.stringify(checked), /private\.example|ghp_|DEMO-/)
+    console.log('Two independent Pirten routes each masked three values, other remained unchanged')
+
+    const checkpoint = [...sample, latest, { type: 'compaction_trigger' }]
+    const item = compactionItem(await send(checkpoint, 'native', 'pirten-2'))
+    assert.equal(secondCalls.length, 1)
+    assert.equal((await health()).nativeCompactions, checked.nativeCompactions + 1)
+    assert.match(await send([item, message('user', 'resume')], 'native', 'pirten-2'), /response.completed/)
+    assert.match(JSON.stringify(secondCalls.at(-1)), /本地规则摘要/)
+    assert.doesNotMatch(JSON.stringify(secondCalls.at(-1)), /private\.example|ghp_|DEMO-/)
+    assert.match(await send([...history, latest], 'limited', 'pirten-2'), /response.completed/)
+    assert.equal(secondCalls.length, 4)
+    assert.match(JSON.stringify(secondCalls.at(-1).input), /本地规则摘要/)
+    assert.match(await send([...history, latest], 'limited', 'pirten-2'), /response.completed/)
+    assert.equal(secondCalls.length, 5)
+    assert.equal(calls.length, primaryCount)
+    const secondStats = await health()
+    assert.equal(secondStats.summaryCacheHits, checked.summaryCacheHits + 1)
+    assert.equal(secondStats.retrySucceeded, checked.retrySucceeded + 1)
+    assert.equal(secondStats.recentEvents[0].provider, 'pirten-2')
+    assert.ok([...calls,...secondCalls,...otherCalls].every(c => !Object.hasOwn(c, '_pirten_local')))
+    assert.equal(badAuth, 0, 'mock providers must only receive their own authorization')
+    console.log('pirten-2 checkpoint, local recovery, summary cache and upstream authorization verified')
+    for (const id of ['misrouted', 'excluded']) {
+      const bad = await fetch('http://' + addr + '/backend-api/codex/responses', {
+        method: 'POST', headers, signal: AbortSignal.timeout(6000),
+        body: JSON.stringify({ model: id + '/gpt-test', prompt_cache_key: headers.session_id, input: [latest], stream: true }),
+      })
+      const error = await bad.text()
+      assert.equal(calls.length, primaryCount, id + ' must not reach the primary provider')
+      assert.equal(badAuth, 0)
+      assert.match(error, /provider does not match relay route/)
+    }
+    console.log('Both allowlisted and excluded providers failed closed on a mismatched route')
   }
   // A warm Bun connection used to resend a POST internally after partial output.
   // Count actual vendor calls, since the relay cannot see a transport-level replay.

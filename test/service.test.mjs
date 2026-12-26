@@ -34,9 +34,13 @@ async function fixture(t) {
   return {
     stateFile, server, port,
     release: () => new Promise(resolve => { server.close(resolve); server.closeAllConnections() }),
-    async start() {
+    async snapshot() {
+      const text = await readFile(join(home, 'page', 'data.js'), 'utf8')
+      return JSON.parse(text.slice(text.indexOf('=') + 1).trim().slice(0, -1))
+    },
+    async start(overrides = {}) {
       const script = 'import { PirtenContinuation } from "./service.mjs"; await PirtenContinuation({}, ' +
-        JSON.stringify(config) + '); console.log("loaded"); setInterval(() => {}, 60000)'
+        JSON.stringify({ ...config, ...overrides }) + '); console.log("loaded"); setInterval(() => {}, 60000)'
       child = spawn(process.env.MAGPIE_BUN || process.execPath, ['--input-type=module', '-e', script], {
         cwd: home, env: { HOME: home, PATH: process.env.PATH }, stdio: ['ignore', 'pipe', 'pipe'],
       })
@@ -103,4 +107,33 @@ test('a persistent port conflict stops at eight probes and releases each tempora
   assert.equal(probes, 8)
   assert.equal(f.server.listening, true)
   await assert.rejects(readFile(f.stateFile + '.lock'), { code: 'ENOENT' })
+})
+
+test('the live host reports valid routes and ignored options without publishing configuration values', async t => {
+  const f = await fixture(t)
+  await f.release()
+  assert.doesNotMatch(await f.start({
+    providerIds: ['pirten', 'pirten-2', 'pirten-2', 'not/valid'],
+    providerUpstreams: { 'pirten-2': 'https://second.example/test-route', unlisted: 'https://other.example' },
+    redactPatterns: ['TICKET-[0-9]{4}', 'x.*'], redactTerms: ['private-term', ''],
+  }), /relay warning/)
+  assert.deepEqual((await f.ready()).readyProviders, ['pirten', 'pirten-2'])
+  const snap = await f.snapshot()
+  assert.equal(snap.config.invalidProviders, 2)
+  assert.equal(snap.config.invalidUpstreams, 1)
+  assert.equal(snap.config.invalidPatterns, 1)
+  assert.equal(snap.config.invalidTerms, 1)
+  assert.equal(snap.config.patternCount, 1)
+  assert.equal(snap.config.termCount, 1)
+  assert.doesNotMatch(JSON.stringify(snap), /second\.example|other\.example|test-route|private-term|TICKET|not\/valid/)
+})
+
+test('a bad primary upstream updates the page instead of leaving an old ready status', async t => {
+  const f = await fixture(t)
+  await f.release()
+  assert.match(await f.start({ upstreamBase: 'http://127.0.0.1:' + f.port + '/v1' }), /upstreamBase/)
+  const snap = await f.snapshot()
+  assert.equal(snap.relay.ready, false)
+  assert.equal(snap.routing.providers[0].upstreamReady, false)
+  assert.equal(snap.routing.providers[0].loaded, false)
 })

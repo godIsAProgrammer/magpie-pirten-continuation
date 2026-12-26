@@ -27,14 +27,14 @@
 
   <section class="tiles">
     <article class="tile">
-      <div class="tile-label">会话别名最高计数</div>
+      <div class="tile-label">单会话最多请求</div>
       <div class="tile-value" id="kpiSession">—</div>
       <div class="tile-meta" id="kpiSessionMeta">活跃会话数 —</div>
     </article>
     <article class="tile">
-      <div class="tile-label">累计转发 / 轮换</div>
+      <div class="tile-label">中继请求 / 重试</div>
       <div class="tile-value" id="kpiRelay">—</div>
-      <div class="tile-meta" id="kpiRelayMeta">100次上限重试 — · 取消 — · 失败 —</div>
+      <div class="tile-meta" id="kpiRelayMeta">超限 — · 取消 — · 失败 —</div>
     </article>
     <article class="tile">
       <div class="tile-label">媒体缓存与处理</div>
@@ -42,16 +42,29 @@
       <div class="tile-meta" id="kpiMediaMeta">转换 — · 命中 — · 失败 —</div>
     </article>
     <article class="tile">
-      <div class="tile-label">近期渠道样本</div>
+      <div class="tile-label">近期渠道成功 / 总数</div>
       <div class="tile-value" id="kpiUsage">—</div>
       <div class="tile-meta" id="kpiUsageMeta">usage.jsonl 末尾 2MB</div>
+    </article>
+    <article class="tile">
+      <div class="tile-label">出站脱敏命中</div>
+      <div class="tile-value" id="kpiRedaction">—</div>
+      <div class="tile-meta" id="kpiRedactionMeta">正在读取统计…</div>
     </article>
   </section>
 
   <section class="card">
     <div class="card-head">
-      <h2>中继会话计数（已脱敏）</h2>
-      <span class="meta" id="sessionMeta">仅展示 SHA-256 前 8 位与调用计数，不含正文与原会话 ID</span>
+      <h2>供应商路由</h2>
+      <span class="meta">显示应配置的本机 Responses 地址</span>
+    </div>
+    <div id="providerList"></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>本地会话请求数</h2>
+      <span class="meta" id="sessionMeta">按本地请求次数排列，显示会话哈希前 8 位。此处不显示上游额度。</span>
     </div>
     <div class="session-list" id="sessionList"></div>
     <p class="empty" id="sessionEmpty" hidden>暂无经由中继的 Pirten 会话记录</p>
@@ -68,9 +81,11 @@
           <thead>
             <tr>
               <th>时间</th>
+              <th>供应商</th>
               <th>状态</th>
-              <th>轮换/重试</th>
+              <th>重试</th>
               <th title="摘要来源与输入字节降幅">摘要</th>
+              <th>脱敏</th>
               <th>图片</th>
               <th>耗时</th>
             </tr>
@@ -84,13 +99,14 @@
     <section class="card">
       <div class="card-head">
         <h2>最近 Pirten 渠道请求</h2>
-        <span class="meta" id="usageMeta">来源：usage.jsonl（不含正文）</span>
+        <span class="meta" id="usageMeta">用量记录最近 2 MiB</span>
       </div>
       <div class="table-wrap">
         <table class="tbl">
           <thead>
             <tr>
               <th>时间</th>
+              <th>供应商</th>
               <th>状态</th>
               <th>图片字节</th>
               <th>耗时</th>
@@ -99,7 +115,7 @@
           <tbody id="usageBody"></tbody>
         </table>
       </div>
-      <p class="empty" id="usageEmpty" hidden>未在 usage.jsonl 末尾样本中发现 pirten 记录</p>
+      <p class="empty" id="usageEmpty" hidden>近期没有所选供应商的记录</p>
     </section>
   </div>
 

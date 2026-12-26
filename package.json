@@ -1,7 +1,7 @@
 {
   "name": "magpie-pirten-continuation",
-  "version": "0.4.3",
-  "description": "Magpie gateway middleware, managed loopback relay, and monitoring page for continuing Pirten Responses conversations past 100 calls.",
+  "version": "0.5.0",
+  "description": "Magpie middleware and local relay for provider-scoped Responses summaries, text redaction and monitoring.",
   "type": "module",
   "license": "MIT",
   "keywords": [
@@ -26,7 +26,10 @@
     "service.mjs",
     "bin",
     "lib",
-    "page",
+    "page/index.html",
+    "page/app.js",
+    "page/style.css",
+    "page/icon.svg",
     "README.md"
   ],
   "engines": {
@@ -47,23 +50,22 @@
     },
     "options": {
       "enabled": true,
+      "providerIds": ["pirten", "pirten-2"],
+      "providerUpstreams": {},
       "redactSecrets": true,
       "redactTerms": [],
+      "redactPatterns": [],
       "summaryMode": "local",
-      "triggerTurns": 90,
       "maxRetainedTurns": 14,
-      "rotateEvery": 90,
       "port": 18886,
       "visionMode": "cache",
-      "upstreamBase": "https://free.pirten.com/v1",
-      "rotatePromptCacheKey": false,
-      "stripContinuationFields": false
+      "upstreamBase": "https://free.pirten.com/v1"
     }
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "test:gateway": "node test/gateway.mjs",
-    "check": "node --check pirten-continuation.middleware.js && node --check service.mjs && node --check bin/pirten-relay.mjs && node --check lib/probe.mjs && node --check lib/summary.mjs && node --check lib/native.mjs && node --check test/recovery.test.mjs && node --check lib/stream.mjs && node --check lib/relay.mjs && node --check lib/media.mjs && node --check lib/status-snapshot.mjs && node --check page/app.js && node --check test/continuation.test.mjs && node --check test/relay.test.mjs && node --check test/media.test.mjs && node --check test/snapshot.test.mjs && node --check test/service.test.mjs && node --check test/gateway.mjs",
+    "check": "node --check pirten-continuation.middleware.js && node --check service.mjs && node --check bin/pirten-relay.mjs && node --check lib/routes.mjs && node --check lib/probe.mjs && node --check lib/summary.mjs && node --check lib/native.mjs && node --check test/recovery.test.mjs && node --check lib/stream.mjs && node --check lib/relay.mjs && node --check lib/media.mjs && node --check lib/status-snapshot.mjs && node --check page/app.js && node --check test/continuation.test.mjs && node --check test/relay.test.mjs && node --check test/media.test.mjs && node --check test/snapshot.test.mjs && node --check test/service.test.mjs && node --check test/gateway.mjs",
     "relay": "node ./bin/pirten-relay.mjs start"
   }
 }
