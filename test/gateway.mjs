@@ -108,7 +108,7 @@ try {
   writeFileSync(service, readFileSync(service, 'utf8').replace('https://free.pirten.com/v1', 'http://127.0.0.1:1/v1').replace('DEFAULT_PORT = 18886', 'DEFAULT_PORT = ' + port))
   const manifest = join(root, 'package.json')
   const pkg = JSON.parse(readFileSync(manifest))
-  Object.assign(pkg.magpie.options, { port, upstreamBase })
+  Object.assign(pkg.magpie.options, { port, upstreamBase, redactTerms: ['private.example', 'CONTEXT'] })
   writeFileSync(manifest, JSON.stringify(pkg))
   run('provider', 'add', 'pirten', 'url=' + base, 'responses=' + base, 'key=test', 'models=gpt-test', 'list=off', 'patience=off')
   run('model', 'api', 'pirten/gpt-test', 'responses')
@@ -117,6 +117,8 @@ try {
   const direct = upstreamBase.replace('/v1', '/other/v1')
   run('provider', 'add', 'other', 'url=' + direct, 'responses=' + direct, 'key=test', 'models=gpt-test', 'list=off', 'patience=off')
   run('model', 'api', 'other/gpt-test', 'responses')
+  run('provider', 'add', 'pirten-2', 'url=' + direct, 'responses=' + direct, 'key=test-other', 'models=gpt-test', 'list=off', 'patience=off')
+  run('model', 'api', 'pirten-2/gpt-test', 'responses')
   await new Promise(resolve => relayReserve.close(resolve))
   run('plugin', 'add', root)
   run('plugin', 'options', pkg.name, JSON.stringify(pkg.magpie.options))
@@ -210,6 +212,23 @@ try {
     assert.equal(recovered.localSummaries, refused.localSummaries)
     assert.equal(recovered.recentEvents[0].trigger, 'session_context')
     console.log('Restored checkpoint → 250K → new session → completed in one client request')
+  }
+  {
+    const marker = 'private.example ' + 'ghp_' + 'Q'.repeat(28)
+    const testInput = [message('user', marker)]
+    const stats = await health()
+    assert.equal(stats.version, pkg.version)
+    assert.match(await send(testInput, 'redaction'), /response.completed/)
+    assert.equal(calls.at(-1).input[0].content[0].text, '[REDACTED_TERM] [REDACTED_TOKEN]')
+    for (const provider of ['pirten-2', 'other']) {
+      assert.match(await send(testInput, 'redaction', provider), /response.completed/)
+      assert.equal(otherCalls.at(-1).input[0].content[0].text, marker)
+    }
+    const checked = await health()
+    assert.equal(checked.requests, stats.requests + 1)
+    assert.equal(checked.attempts, stats.attempts + 1)
+    assert.doesNotMatch(JSON.stringify(checked), /private\.example|ghp_/)
+    console.log('Pirten redaction verified, pirten-2 and other received unchanged text')
   }
   // A warm Bun connection used to resend a POST internally after partial output.
   // Count actual vendor calls, since the relay cannot see a transport-level replay.

@@ -378,3 +378,77 @@ test('a late instruction never hides an overlong history or becomes checkpoint t
   assert.equal(modelSegments(result.input), 14)
   assert.equal(result.input[0].content[0].text.includes('new restriction'), false)
 })
+
+test('only Pirten Responses text is redacted, independent of folding and chained references', () => {
+  const key = 'sk-' + 'F'.repeat(24)
+  const token = 'ghp_' + 'T'.repeat(36)
+  const opaque = { type: 'input_image', image_url: 'data:image/png;base64,' + key }
+  const body = {
+    model: key, instructions: 'task-manager disk-usage mask-id ' + key, previous_response_id: key,
+    tools: [{ type: 'function', name: 'echo', description: key }],
+    input: [
+      { role: 'developer', content: 'see docs.Example.org/' + token },
+      { type: 'reasoning', summary: [{ type: 'summary_text', text: key }], encrypted_content: key },
+      { type: 'message', role: 'user', content: [opaque, { type: 'input_text', text: 'Bearer ' + 'Z'.repeat(28) }] },
+      { type: 'function_call', call_id: key, arguments: JSON.stringify({ token, url: 'DOCS.example.org', number: 5 }) },
+      { type: 'function_call_output', call_id: key, output: [{ type: 'text', text: key }] },
+      { type: 'local_shell_call', action: { type: 'exec', command: ['echo', key] } },
+      { type: 'custom_tool_call', input: 'echo ' + token },
+      { type: 'custom_tool_call_output', output: 'got ' + key },
+      { type: 'compaction', encrypted_content: key },
+    ],
+  }
+  const options = { summaryMode: 'local', redactTerms: ['docs.example.org'], providerIds: ['other', 'pirten-2'] }
+  for (const provider of ['other', 'pirten-2']) assert.equal(run(body, { provider, options }), undefined)
+  assert.equal(run(body, { options: { enabled: false } }), undefined)
+  assert.equal(run(body, { protocol: 'chat-completions' }), undefined)
+  const result = run(body, { options })
+  assert.equal(result.instructions, 'task-manager disk-usage mask-id [REDACTED_KEY]')
+  assert.equal(result.model, key)
+  assert.equal(result.previous_response_id, key)
+  assert.deepEqual(result.tools, body.tools)
+  const items = result.input
+  assert.equal(items[0].content, 'see [REDACTED_TERM]/[REDACTED_TOKEN]')
+  assert.equal(items[1].summary[0].text, '[REDACTED_KEY]')
+  assert.equal(items[1].encrypted_content, key)
+  assert.deepEqual(items[2].content[0], opaque)
+  assert.equal(items[2].content[1].text, 'Bearer [REDACTED_TOKEN]')
+  assert.equal(items[3].call_id, key)
+  assert.deepEqual(JSON.parse(items[3].arguments), { token: '[REDACTED_TOKEN]', url: '[REDACTED_TERM]', number: 5 })
+  assert.equal(items[4].output[0].text, '[REDACTED_KEY]')
+  assert.deepEqual(items[5].action.command, ['echo', '[REDACTED_KEY]'])
+  assert.equal(items[6].input, 'echo [REDACTED_TOKEN]')
+  assert.equal(items[7].output, 'got [REDACTED_KEY]')
+  assert.deepEqual(items[8], body.input[8])
+  assert.equal(run(result, { options }), undefined)
+})
+
+test('redaction handles string inputs, private key blocks, JWTs, literal terms and disabled rules', () => {
+  const jwt = ['eyJ' + 'A'.repeat(16), 'eyJ' + 'B'.repeat(14), 'C'.repeat(30)].join('.')
+  const delimiter = label => '-'.repeat(5) + label + ' PRIVATE KEY' + '-'.repeat(5)
+  const pem = [delimiter('BEGIN'), 'dummy test material', delimiter('END')].join('\n')
+  const body = { input: jwt + '\n' + pem + ' PRE[123] pre1' }
+  assert.equal(run(body, { options: { redactSecrets: false } }), undefined)
+  assert.equal(run(body, { options: { redactTerms: ['pre[123]'] } }).input,
+    '[REDACTED_JWT]\n[REDACTED_PRIVATE_KEY] [REDACTED_TERM] pre1')
+  assert.equal(run({ input: 'private' }, { options: { redactSecrets: false, redactTerms: ['PRIVATE'] } }).input, '[REDACTED_TERM]')
+  assert.equal(run({ input: 'plain text' }, { options: { redactTerms: [null, '', ' ', 'a'.repeat(257)] } }), undefined)
+})
+
+test('legacy folding archives only sanitized visible text', () => {
+  const input = history(100)
+  const token = 'github_pat_' + 'X'.repeat(28)
+  input[0] = message('user', token)
+  const result = run({ input })
+  assert.equal(modelSegments(result.input), 14)
+  assert.ok(!JSON.stringify(result.input).includes(token))
+  assert.match(result.input[0].content[0].text, /REDACTED_TOKEN/)
+})
+
+test('redaction changes only JSON string values in tool arguments, even with escaped values and numeric IDs', () => {
+  const args = '{ "name": "quote: \\"private\\"", "private": [12345678901234567890,"priv\\u0061te"] }'
+  const options = { redactTerms: ['private'] }
+  const result = run({ input: [{ type: 'function_call', arguments: args }] }, { options })
+  assert.equal(result.input[0].arguments,
+    '{ "name": "quote: \\"[REDACTED_TERM]\\"", "private": [12345678901234567890,"[REDACTED_TERM]"] }')
+})

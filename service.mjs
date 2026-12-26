@@ -1,5 +1,6 @@
 // Magpie Bun plugin host entrypoint — export ONLY the plugin factory function.
 import http from 'node:http'
+import { setTimeout as delay } from 'node:timers/promises'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -30,6 +31,8 @@ function normalizeServiceOptions(raw = {}) {
   } catch { /* relay will validate */ }
   return {
     enabled: source.enabled !== false,
+    redactSecrets: source.redactSecrets !== false,
+    redactTerms: source.redactTerms,
     summaryMode: source.summaryMode === 'off' ? 'off' : 'local',
     triggerTurns: num(source.triggerTurns, 90, 2, 99),
     maxRetainedTurns: num(source.maxRetainedTurns, 14, 1, 98),
@@ -53,6 +56,8 @@ function probeHealth(port) {
   return new Promise(resolveProbe => {
     const req = http.get({ host: '127.0.0.1', port, path: '/health', timeout: 500 }, res => {
       let body = ''
+      res.on('error', () => resolveProbe(null))
+      res.on('aborted', () => resolveProbe(null))
       res.setEncoding('utf8')
       res.on('data', chunk => { if (body.length < 65536) body += chunk })
       res.on('end', () => {
@@ -80,6 +85,7 @@ async function startMonitorService(rawOptions = {}) {
   let relay = null
   let relayReused = false
   let timer = null
+  let closed = false
   let lastRemoteStatus = null
   let writePending = false
 
@@ -103,56 +109,75 @@ async function startMonitorService(rawOptions = {}) {
     }
   }
 
-  const existing = await probeHealth(config.port)
-  if (existing) {
-    relayReused = true
-    lastRemoteStatus = existing
-    recentEvents = Array.isArray(existing.recentEvents) ? existing.recentEvents : []
-    flushSnapshot(existing)
-  } else if (config.enabled) {
-    const mediaConverter = createMediaConverter({
-      mode: config.visionMode,
-      mediaCacheDir: config.mediaCacheDir,
-    })
-    relay = createRelay({
-      upstreamBase: config.upstreamBase,
-      port: config.port,
-      rotateEvery: config.rotateEvery,
-      summaryMode: config.summaryMode,
-      maxRetainedTurns: config.maxRetainedTurns,
-      stateFile: config.stateFile,
-      mediaConverter,
-      onEvent(event) {
-        recentEvents.unshift(event)
-        if (recentEvents.length > 30) recentEvents.length = 30
-        flushSnapshot()
-      },
-    })
-    await relay.start()
-    flushSnapshot()
-  } else {
-    flushSnapshot({ ready: false, port: config.port })
+  // Magpie may load the next host while the previous one still owns the
+  // lock or socket. Probe on each retry so only one host starts a relay.
+  async function attachOrStart() {
+    for (let attempt = 1; attempt <= 8; attempt++) {
+      const existing = await probeHealth(config.port)
+      if (closed) return
+      if (existing) {
+        relayReused = true
+        lastRemoteStatus = existing
+        recentEvents = Array.isArray(existing.recentEvents) ? existing.recentEvents : []
+        flushSnapshot(existing)
+        return
+      }
+      if (!config.enabled) {
+        flushSnapshot({ ready: false, port: config.port })
+        return
+      }
+      const candidate = createRelay({
+        ...config,
+        mediaConverter: createMediaConverter({ mode: config.visionMode, mediaCacheDir: config.mediaCacheDir }),
+        onEvent(event) {
+          recentEvents.unshift(event)
+          if (recentEvents.length > 30) recentEvents.length = 30
+          flushSnapshot()
+        },
+      })
+      try {
+        await candidate.start()
+      } catch (err) {
+        if (attempt === 8 || !['EADDRINUSE', 'ERR_RELAY_LOCKED'].includes(err.code)) throw err
+        await delay(400)
+        continue
+      }
+      if (closed) return candidate.close()
+      relay = candidate
+      relayReused = false
+      lastRemoteStatus = null
+      recentEvents = []
+      flushSnapshot()
+      return
+    }
   }
 
-  timer = setInterval(async () => {
-    if (relayReused) {
-      const health = await probeHealth(config.port)
-      if (health) {
-        lastRemoteStatus = health
-        if (Array.isArray(health.recentEvents)) recentEvents = health.recentEvents
-      }
-      flushSnapshot(health ?? { ready: false, port: config.port })
-    } else {
+  // A healthy old host may exit just after we attach. Do not overlap checks.
+  async function refresh() {
+    try {
+      if (relayReused) await attachOrStart()
+      else flushSnapshot()
+    } catch (err) {
+      relayReused = false
+      lastRemoteStatus = { ready: false, port: config.port }
       flushSnapshot()
+      console.warn('Pirten relay unavailable:', err.message)
     }
-  }, 3000)
-  timer.unref?.()
+    if (!closed) schedule()
+  }
+  function schedule() {
+    timer = setTimeout(refresh, 3000)
+    timer.unref?.()
+  }
+  await attachOrStart()
+  schedule()
 
   activeController = {
     port: relay?.status?.port ?? config.port,
-    reused: relayReused,
+    get reused() { return relayReused },
     async close() {
-      if (timer) { clearInterval(timer); timer = null }
+      closed = true
+      clearTimeout(timer)
       if (relay) await relay.close()
       activeController = null
     },

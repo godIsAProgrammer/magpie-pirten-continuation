@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-continuation",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Magpie gateway middleware, managed loopback relay, and monitoring page for continuing Pirten Responses conversations past 100 calls.",
   "type": "module",
   "license": "MIT",
@@ -47,6 +47,8 @@
     },
     "options": {
       "enabled": true,
+      "redactSecrets": true,
+      "redactTerms": [],
       "summaryMode": "local",
       "triggerTurns": 90,
       "maxRetainedTurns": 14,
@@ -61,7 +63,7 @@
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "test:gateway": "node test/gateway.mjs",
-    "check": "node --check pirten-continuation.middleware.js && node --check service.mjs && node --check bin/pirten-relay.mjs && node --check lib/probe.mjs && node --check lib/summary.mjs && node --check lib/native.mjs && node --check test/recovery.test.mjs && node --check lib/stream.mjs && node --check lib/relay.mjs && node --check lib/media.mjs && node --check lib/status-snapshot.mjs && node --check page/app.js && node --check test/continuation.test.mjs && node --check test/relay.test.mjs && node --check test/media.test.mjs && node --check test/snapshot.test.mjs && node --check test/gateway.mjs",
+    "check": "node --check pirten-continuation.middleware.js && node --check service.mjs && node --check bin/pirten-relay.mjs && node --check lib/probe.mjs && node --check lib/summary.mjs && node --check lib/native.mjs && node --check test/recovery.test.mjs && node --check lib/stream.mjs && node --check lib/relay.mjs && node --check lib/media.mjs && node --check lib/status-snapshot.mjs && node --check page/app.js && node --check test/continuation.test.mjs && node --check test/relay.test.mjs && node --check test/media.test.mjs && node --check test/snapshot.test.mjs && node --check test/service.test.mjs && node --check test/gateway.mjs",
     "relay": "node ./bin/pirten-relay.mjs start"
   }
 }

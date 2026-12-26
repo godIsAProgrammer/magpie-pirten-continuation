@@ -550,3 +550,52 @@ test('large data-only completion after a retry seeds the cache', async t => {
   await (await f.send()).text()
   assert.equal(f.relay.status.summaryCacheHits, 1)
 })
+
+test('relay protects native checkpoints, converted media text and both attempts without altering authorization', async t => {
+  const token = 'ghp_' + 'Q'.repeat(28)
+  const f = await setup(t, (res, n) => n === 1 ? limit(res) : done(res), {
+    redactTerms: ['workspace.example', 'CONTEXT'],
+    mediaConverter: { async convertBody(body) {
+      return { changed: true, body: { ...body, input: [...body.input, message('user', 'ocr ' + token)] } }
+    } },
+  })
+  const native = { ...checkpoint, input: [message('user', 'goal ' + token + ' workspace.example'), checkpointMessage] }
+  const text = await (await f.send(native)).text()
+  assert.match(text, /REDACTED_TOKEN/)
+  assert.doesNotMatch(text, /ghp_|workspace\.example/)
+  assert.equal(f.calls.length, 0)
+  await (await f.send({ ...original, instructions: 'work at Workspace.Example' })).text()
+  assert.equal(f.calls.length, 2)
+  for (const { body, headers } of f.calls) {
+    assert.equal(body.instructions, 'work at [REDACTED_TERM]')
+    assert.equal(body.input.at(-1).content, 'ocr [REDACTED_TOKEN]')
+    assert.equal(headers.authorization, 'Bearer upstream-only')
+  }
+  assert.doesNotMatch(JSON.stringify(await f.health()), /ghp_|workspace\.example/i)
+})
+
+test('sensitive content rejection is classified and forwarded once without logging its text', async t => {
+  const err = { error: { message: 'pirten: 疑似真实密钥或敏感违规内容 private-example' } }
+  const f = await setup(t, res => res.writeHead(400).end(JSON.stringify(err)))
+  const r = await f.send()
+  assert.equal(r.status, 400)
+  assert.deepEqual(await r.json(), err)
+  assert.equal(f.calls.length, 1)
+  const h = await f.health()
+  assert.equal(h.recentEvents[0].category, 'sensitive_blocked')
+  assert.equal(h.retries, 0)
+  assert.doesNotMatch(JSON.stringify(h), /private-example/)
+})
+
+test('an early sensitive rejection in SSE does not trigger a retry or expose error text in health', async t => {
+  const wire = started + event({ type: 'response.failed', response: { error: {
+    code: 'context_length_exceeded', message: '疑似真实密钥或敏感违规内容 private-detail',
+  } } })
+  const f = await setup(t, res => sse(res, wire))
+  assert.equal(await (await f.send()).text(), wire)
+  assert.equal(f.calls.length, 1)
+  const h = await f.health()
+  assert.equal(h.failed, 1)
+  assert.equal(h.recentEvents[0].category, 'sensitive_blocked')
+  assert.doesNotMatch(JSON.stringify(h), /private-detail/)
+})

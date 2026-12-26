@@ -1,6 +1,15 @@
-# Magpie Pirten Continuation 0.4.2
+# Magpie Pirten Continuation 0.4.3
 
 基于 [XiNian-dada/magpie-pirten-continuation](https://github.com/XiNian-dada/magpie-pirten-continuation) 的本地中继和 Magpie 插件。保留原项目的会话管理与附件处理。
+
+## 0.4.3 热更新与出站脱敏
+
+- **热更新时自动接管中继。** 新宿主先检查已有中继。端口或会话文件锁临时被占用时，每隔 400 毫秒重新检查一次，含首次最多尝试 8 次。复用的旧进程退出后，插件会在下次健康检查时尝试接管。状态文件损坏或权限错误会直接报错。可在监控页或 `/health` 的 `version` 字段确认正在运行的版本。
+- **默认遮盖出站文本中的常见密钥。** 在消息、指令、工具调用参数和文本结果中，用占位符替换识别到的 API 密钥、访问令牌、JWT、完整 PEM 私钥等。中继也检查本地摘要的输入和附件转换生成的文字。可用 `redactTerms` 添加域名等字面量。脱敏过程不改动原始客户端历史、授权头、会话与工具标识、加密字段或媒体数据。
+- **敏感内容拦截单独计数。** 如果上游仍明确返回敏感内容拦截，插件将该错误原样返回客户端，监控页只记录分类 `sensitive_blocked`，不会因此发起重试。
+- **仍只处理 `pirten` 的 Responses 请求。** 不匹配 `pirten-2` 或其他供应商。保持本地规则摘要和一次自动续接，不增加摘要模型。此版选取了上游 `d0bcde9` 的热更新处理和 `006ab44` 的脱敏功能，保留 Fork 的会话处理方式。
+
+脱敏基于格式匹配，可能误判或漏掉非标准、拆分的密钥。它不扫描二进制附件、工具定义和任意元数据，也不会清理客户端、媒体缓存或其他系统已经保存的内容。请勿直接发送真实凭据。仅使用独立中继时，脱敏适用于所有显式发给该端口的请求。
 
 ## 0.4.2 接续明确要求新开会话的 250K 错误
 
@@ -50,7 +59,7 @@ magpie plugin logout pirten-compact
 
 ### Codex 原生压缩
 
-当前验证的 Magpie 0.1.7573 会把 `compaction_trigger` 转成一条没有可用工具的摘要请求。中继在处理媒体和会话状态之前，核对末尾消息、完整的压缩提示和工具字段，在本机提取上下文。Magpie 将摘要封装为 Codex 检查点，后续请求由 Codex 发起。客户端已退出时，插件无法代替客户端继续任务。
+已验证的 Magpie 0.1.7573 和 0.1.7734 会把 `compaction_trigger` 转成一条没有可用工具的摘要请求。中继在处理媒体和会话状态之前，核对末尾消息、完整的压缩提示和工具字段，在本机提取上下文。Magpie 将摘要封装为 Codex 检查点，后续请求由 Codex 发起。客户端已退出时，插件无法代替客户端继续任务。
 
 如果新版 Magpie 更改了这个请求格式，未匹配的请求会按普通请求转发。升级后可运行 `npm run test:gateway`，核对 Pirten 本地压缩、上下文恢复和另一供应商的独立路由。测试使用临时配置目录和两个本机模拟接口。
 
@@ -82,7 +91,7 @@ magpie plugin logout pirten-compact
   - 仅作用于 `provider.id === "pirten"` 且 `protocol === "responses"` 的请求。
   - 仅在 `summaryMode` 选为 `off` 的兼容模式下按轮数折叠。当可见模型输出段（`assistant` 与连续 `reasoning` / 工具调用等）达到 `triggerTurns`（默认 `90`）时，将较早历史无损序列化为单条 `user` checkpoint，保留最近 `maxRetainedTurns`（默认 `14`）段完整上下文、工具调用配对及尾部 `reasoning`（含 `encrypted_content`）。
   - 同时从 `message.content` 与 `function_call_output` / `custom_tool_call_output` / `local_shell_call_output` 的数组 `output` 中提取 `input_image` / `input_file` 至 checkpoint 附件区，避免把数 MB 图片的 base64 文本直接序列化进 checkpoint 文本造成 token 爆炸。
-  - 所有 `system` / `developer` 消息原样保留，最新 `compaction` / 严格匹配完整头部与尾部的既有 checkpoint 作为硬屏障不被跨越（用户粘贴代码片段含标签名不会误触发屏障）；未知结构或孤立工具输出保守跳过（返回 `undefined`）。
+  - 折叠时单独保留脱敏后的 `system` / `developer` 消息，最新 `compaction` / 严格匹配完整头部与尾部的既有 checkpoint 作为硬屏障不被跨越（用户粘贴代码片段含标签名不会误触发屏障）；未知结构或孤立工具输出跳过折叠。
   - 默认保留 `previous_response_id` / `conversation` 并跳过折叠。可显式开启 `stripContinuationFields: true`（仅适用于始终重发完整 `input` 的客户端）。
   - **注意**：配合 `pirten-relay` 使用时请保持 `rotatePromptCacheKey: false`，避免无会话头时中继将其误判为新会话、或在有会话头时被中继直接覆盖为 `alias`。
 - [service.mjs](service.mjs) + [lib/status-snapshot.mjs](lib/status-snapshot.mjs) + [page/](page/)（Magpie 插件宿主托管中继与监控页）：
@@ -130,6 +139,8 @@ npm run test:gateway
 /Applications/magpie.app/Contents/MacOS/magpie plugin options magpie-pirten-continuation '{
   "enabled": true,
   "summaryMode": "local",
+  "redactSecrets": true,
+  "redactTerms": [],
   "triggerTurns": 90,
   "maxRetainedTurns": 14,
   "rotatePromptCacheKey": false,
@@ -186,6 +197,8 @@ node <repo-dir>/bin/pirten-relay.mjs status --port 18886
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `enabled` | `true` | 是否启用中间件 |
+| `redactSecrets` | `true` | 遮盖出站文本中的常见密钥和令牌。关闭后，自定义词条和摘要原有的过滤仍然有效 |
+| `redactTerms` | `[]` | 不区分大小写的字面量列表，最多 64 条，每条最多 256 个字符。例 `["private.example"]`。命中时替换为 `[REDACTED_TERM]`，监控页不显示具体词条 |
 | `summaryMode` | `local` | `local` 在明确超限或识别到 Magpie 的 Codex 检查点时使用本地规则压缩，`off` 关闭摘要并使用旧版按轮数折叠 |
 | `triggerTurns` | `90` | 仅在 `off` 模式触发原文折叠的可见模型输出段阈值（范围 `2..99`） |
 | `maxRetainedTurns` | `14` | 近期保留轮数，摘要模式范围为 1 到 98，兼容模式下应小于 `triggerTurns` |

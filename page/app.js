@@ -42,6 +42,7 @@
     if (cat === 'interrupted') return el('span', 'tag warn', '流式中断');
     if (cat === 'ok') return el('span', 'tag ok', `${status} 正常`);
     if (cat === 'session_100') return el('span', 'tag err', '400 100次上限');
+    if (cat === 'sensitive_blocked') return el('span', 'tag err', '敏感内容拦截');
     if (cat === 'image_blocked') return el('span', 'tag err', '400 图片拦截');
     if (cat === 'no_subscription') return el('span', 'tag warn', '403 无订阅');
     if (cat === 'cancelled') return el('span', 'tag warn', '499 已取消');
@@ -102,7 +103,7 @@
 
     $('kpiUsage').textContent = `${uc.ok ?? 0} / ${uc.total ?? 0}`;
     $('kpiUsageMeta').textContent =
-      `需新开会话 ${uc.sessionContext ?? 0} · 100次上限 ${uc.session100 ?? 0} · 图片拦截 ${uc.imageBlocked ?? 0} · 403 ${uc.noSub403 ?? 0} · 取消 ${uc.cancelled ?? 0}`;
+      `需新开会话 ${uc.sessionContext ?? 0} · 100次上限 ${uc.session100 ?? 0} · 敏感内容拦截 ${uc.sensitiveBlocked ?? 0} · 图片拦截 ${uc.imageBlocked ?? 0} · 403 ${uc.noSub403 ?? 0} · 取消 ${uc.cancelled ?? 0}`;
 
     const sessionList = $('sessionList');
     sessionList.textContent = '';
@@ -163,9 +164,11 @@
     const grid = $('cfgGrid');
     grid.textContent = '';
     const pairs = [
+      ['中继版本', relay.version || '未知'],
       ['上游地址', cfg.upstreamLabel || '—'],
       ['监听地址', `http://127.0.0.1:${relay.port || cfg.port || 18886}/v1`],
       ['当前 pirten 地址', routing.endpointLabel || '—'],
+      ['常见密钥脱敏', cfg.redactSecrets ? '开启' : '关闭'],
       ['图片预处理模式', cfg.visionMode || 'cache'],
       ['stripContinuationFields', String(Boolean(cfg.stripContinuationFields))],
       ['rotatePromptCacheKey', String(Boolean(cfg.rotatePromptCacheKey))],
